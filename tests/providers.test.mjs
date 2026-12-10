@@ -24,6 +24,7 @@ async function fixture(t) {
       join(repo, "node_modules", pkg),
       join(root, "node_modules", pkg),
     );
+  cpSync(join(repo,"pricing.json"),join(root,"pricing.json"));
   cpSync(join(repo, "dist"), join(root, "dist"), { recursive: true });
   writeFileSync(join(root, "package.json"), '{"type":"module"}');
   const set = (bin, code) =>
@@ -163,4 +164,12 @@ test("the saved Claude audit distinguishes reported usage from requested effort"
   assert.equal(entry.status, "verified");
   assert.equal(entry.effort, "xhigh (requested)");
   assert.equal(entry.session, "provider-session");
+  const fs = await import("node:fs");
+  const markdown = fs.readFileSync(join(root, "model-audit.md"), "utf8");
+  assert.ok(
+    markdown.includes(
+      "claude-opus-5-5 | claude-opus-5-5 | xhigh (requested) | verified",
+    ),
+  );
+  assert.ok(markdown.includes("[provider-session](quality-gate/models/"));
 });

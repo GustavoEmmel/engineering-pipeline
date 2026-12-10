@@ -71,13 +71,15 @@ Checkpoints live in the checkout's Git administrative directory under `engineeri
 
 ## Verify models used in a feature
 
-Run this in the feature's checkout:
+Open `.specs/features/<id>/model-audit.md` for the per-session table. The runner updates it on each provider event and links each row to its original evidence. To display the same audit in a terminal, run this in the feature's checkout:
 
 ```sh
 ~/.local/bin/engineering-pipeline models customer-search
 ```
 
 Each row shows a stage, the requested and provider-reported model, effort, session ID and outcome. The underlying JSON files are in `.specs/features/<id>/quality-gate/models/`. They record provider observations separately from the requested configuration. For Claude, a verified row requires the configured ID in the returned per-model usage breakdown. The raw record includes its token counts. Claude’s CLI does not echo an authoritative effective effort, so the table labels that value as requested. Codex reports both the selected model and reasoning effort in the thread handshake. Its record also includes the completed turn ID. Failed, interrupted and rerouted attempts remain visible. These are local diagnostic records rather than cryptographically signed attestations.
+
+The audit also lists input, output and total tokens, elapsed time, estimated USD for every invocation, and total and mean cost per stage within the feature. Stage totals include completed and failed attempts. Each mean uses only attempts with a reported or estimable price, and the table shows that denominator. Claude costs come from the CLI's per-model usage. Codex costs use request-level token updates, separating ordinary input, cache reads, cache writes and output. The estimate uses Standard rates and assumes 30-minute cache retention. Long-context multipliers apply per request. Reasoning tokens are already included in output. Model prices and their source dates are in `pricing.json`. Add a rate there when swapping to a different reviewer if you want its cost estimated. Missing data appears as a dash. These estimates help compare workflow costs under API pricing. Your subscriptions have their own billing terms. [OpenAI model pricing](https://developers.openai.com/api/docs/models/gpt-6.2-astra) and [cache accounting](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 ## Change a model
 

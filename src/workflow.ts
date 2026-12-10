@@ -343,6 +343,8 @@ export class Workflow {
     this.state.notes += "\n" + note;
     if (this.state.next === "needs-human" && this.state.waitingAt) {
       this.state.next = this.state.waitingAt;
+      this.state.waitingAt = undefined;
+      this.state.message = "";
       this.state.devFixes = 0;
     }
     this.save();
@@ -393,7 +395,7 @@ export class Workflow {
         pin,
         this.root,
         skillPrompt +
-          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. Select specialist QA tracks in qaFocus only for material risks beyond general functional QA. Use an empty array for routine changes. Return markdown in the respective fields. If a product decision is required, return blocked with the actual question.\nFeature: " +
+          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. Select specialist QA tracks in qaFocus only for material risks beyond general functional QA. Use an empty array for routine changes. Keep small-feature plans compact. Return markdown in the respective fields. Leave commits and publication to the user. If a product decision is required, return blocked with the actual question.\nFeature: " +
           s.brief +
           "\nHuman clarifications: " +
           s.notes,

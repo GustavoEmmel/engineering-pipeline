@@ -10,3 +10,7 @@ Run the installed engineering pipeline from the target Git checkout using Bash. 
 Derive a short lowercase, hyphenated feature ID from the request when none was supplied. Shell-quote the ID, request and any option values as literal arguments. Invoke `"$HOME/.local/bin/engineering-pipeline" start-development FEATURE "request"`. A user-supplied base branch can be passed with `--base REF`. To resume, pass only the feature ID. To answer a prior planning question, add `--note "answer"`.
 
 Wait for the process to exit. For a backgrounded Bash task, poll its output. Surface the actual blocker or the verification result and artifact directory. At await-ui, hand product and UI validation back to the user. All planning, code changes and verification belong to the launcher.
+
+If asked which models ran, execute `"$HOME/.local/bin/engineering-pipeline" models FEATURE` and report the provider observations for that feature.
+
+Include the path to `.specs/features/FEATURE/model-audit.md` when reporting the outcome.

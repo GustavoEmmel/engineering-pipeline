@@ -20,7 +20,7 @@ import {
   tool,
 } from "./config.js";
 import { claudeEnv, claudeRun, codexRun, profileDir } from "./providers.js";
-import { modelHistory } from "./audit.js";
+import { modelHistory, writeModelAudit } from "./audit.js";
 import { Workflow, git } from "./workflow.js";
 
 const usage = `engineering-pipeline doctor [--live]
@@ -151,8 +151,12 @@ async function main() {
   const flow = new Workflow(root, id, rest.join(" ") || undefined, values.base);
   if (cmd === "models") {
     const rows = modelHistory(flow.dir);
-    if (rows.length) console.table(rows);
-    else console.log("No provider audit records for this feature yet.");
+    if (rows.length) {
+      if (!existsSync(join(flow.dir, "model-audit.md")))
+        writeModelAudit(flow.dir);
+      console.table(rows.map(({ file, ...row }) => row));
+      console.log("Audit file: " + join(flow.dir, "model-audit.md"));
+    } else console.log("No provider audit records for this feature yet.");
     console.log(
       "Provider evidence: " + join(flow.dir, "quality-gate", "models"),
     );

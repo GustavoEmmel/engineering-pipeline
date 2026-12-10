@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { tool, type Pin } from "./config.js";
 
+import { claudeUsage, codexUsage, prices, type Usage } from "./usage.js";
 import type { Observer } from "./audit.js";
 
 export const profileDir = join(
@@ -94,6 +95,7 @@ export async function claudeRun<T extends z.ZodType>(
   ];
   // Restricted mode confines file reads to the working directory and declared skill bundle.
   if (skill) args.push("--add-dir", skill);
+  if (write || verify) args.push("--allowedTools", "Bash");
   const env = {
     ...claudeEnv(),
     CLAUDE_CODE_EFFORT_LEVEL: pin.effort,
@@ -150,17 +152,37 @@ export async function claudeRun<T extends z.ZodType>(
       child.once("error", reject);
       child.once("close", resolve);
     });
-    child.stdin.end(prompt);
+    // Supply the active skill in the first request so each fresh worker can select the references its stage needs.
+    const instruction = skill
+      ? prompt +
+        "\nThe following is the complete active SKILL.md. Read other references only as required by the current stage. The orchestrator handles writing the returned plan and evidence, approvals and model routing.\n" +
+        readFileSync(join(skill, "SKILL.md"), "utf8")
+      : prompt;
+    child.stdin.end(instruction);
     const code = await done;
     if (streamError) throw streamError;
     if (!result) throw Error(stderr.trim() || "Claude returned no result");
+    const metrics = claudeUsage(result.modelUsage);
+    if (metrics)
+      observe?.({ status: "usage", metrics, sessionId: result.session_id });
     if (code !== 0 || result.is_error || result.subtype !== "success") {
       throw Error(
         String(result.result || result.errors || stderr || result.subtype),
       );
     }
     const used = Object.keys(result.modelUsage ?? {});
-    if (used.length !== 1 || used[0] !== pin.model) {
+    const canonical = result.modelUsage?.[used[0]]?.canonicalModel;
+    if (
+      used.length !== 1 ||
+      used[0] !== pin.model ||
+      (canonical && canonical !== pin.model)
+    ) {
+      observe?.({
+        status: "failed",
+        reportedModels: used,
+        model: canonical || used.join(", "),
+        sessionId: result.session_id,
+      });
       throw Error(
         "Model usage does not match pin " +
           pin.model +
@@ -193,6 +215,8 @@ export async function codexRun<T extends z.ZodType>(
   schema: T,
   observe?: Observer,
 ): Promise<z.output<T>> {
+  const rate = prices()[pin.model];
+  let metrics: Usage | undefined;
   const scratch = mkdtempSync(join(tmpdir(), "engineering-review-"));
   const args = [
     "app-server",
@@ -265,6 +289,15 @@ export async function codexRun<T extends z.ZodType>(
         if (msg.error) p?.reject(Error(msg.error.message));
         else p?.resolve(msg.result);
         pending.delete(msg.id);
+      } else if (msg.method === "thread/tokenUsage/updated") {
+        const usage = msg.params.tokenUsage;
+        metrics = codexUsage(metrics, usage.total, usage.last, rate);
+        observe?.({
+          status: "usage",
+          metrics,
+          sessionId: msg.params.threadId,
+          turnId: msg.params.turnId,
+        });
       } else if (msg.method === "model/rerouted") {
         observe?.({
           status: "rerouted",

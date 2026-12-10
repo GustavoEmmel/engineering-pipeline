@@ -1,0 +1,13 @@
+{
+  "gpt-6.2-astra": {
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+    "checked": "2026-12-09",
+    "input": 8,
+    "cacheRead": 0.4,
+    "cacheWrite": 10,
+    "output": 40,
+    "longContextAbove": 272000,
+    "longInputMultiplier": 2,
+    "longOutputMultiplier": 1.5
+  }
+}
