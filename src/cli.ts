@@ -1,0 +1,162 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { parseArgs } from "node:util";
+import { z } from "zod";
+import {
+  config,
+  home,
+  skillDir,
+  skillLock,
+  skillNames,
+  tool,
+} from "./config.js";
+import { claudeEnv, claudeRun, codexRun, profileDir } from "./providers.js";
+import { Workflow, git } from "./workflow.js";
+
+const usage = `engineering-pipeline doctor [--live]
+engineering-pipeline login [claude|codex]
+engineering-pipeline start-development FEATURE "request" [--base REF]
+engineering-pipeline start-development FEATURE [--note "clarification"]
+engineering-pipeline quality-gate FEATURE [--approve-ui] [--note "accepted changes"]
+engineering-pipeline quality-gate FEATURE --approve-final
+engineering-pipeline status FEATURE`;
+function show(flow: Workflow) {
+  const s = flow.state;
+  console.log(s.next + " · " + flow.id);
+  if (s.message) console.log(s.message);
+  console.log("Artifacts: " + flow.dir);
+  if (s.next === "await-ui")
+    console.log(
+      "Validate the product/UI, then invoke /quality-gate " +
+        flow.id +
+        " with your approval.",
+    );
+  if (s.next === "await-final")
+    console.log(
+      "Review quality-gate/final-report.json and the stage reports before final approval.",
+    );
+}
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      help: { type: "boolean", short: "h" },
+      "approve-ui": { type: "boolean" },
+      "approve-final": { type: "boolean" },
+      live: { type: "boolean" },
+      note: { type: "string" },
+      base: { type: "string" },
+    },
+  });
+  const [cmd, id, ...rest] = positionals;
+  if (!cmd || cmd === "help" || values.help) {
+    console.log(usage);
+    return;
+  }
+  if (cmd === "login") {
+    if (!id || id === "claude") {
+      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      const run = spawnSync(tool("claude"), ["auth", "login", "--claudeai"], {
+        env: claudeEnv(),
+        stdio: "inherit",
+      });
+      process.exitCode = run.status ?? 1;
+    } else if (id === "codex") {
+      const run = spawnSync(tool("codex"), ["login"], { stdio: "inherit" });
+      process.exitCode = run.status ?? 1;
+    } else throw Error(usage);
+    return;
+  }
+  if (cmd === "doctor") {
+    const cfg = config(),
+      lock = skillLock();
+    console.log("Model settings: " + join(home, "pipeline.yaml"));
+    for (const [role, pin] of Object.entries(cfg.models))
+      console.log(role + " · " + pin.model + " · " + pin.effort);
+    for (const name of skillNames) {
+      const md = readFileSync(join(skillDir(name, lock), "SKILL.md"), "utf8");
+      console.log(
+        name +
+          " · " +
+          (md.match(/^\s*version:\s*["']?([\d.]+)/m)?.[1] || "unversioned") +
+          " · " +
+          lock[name].commit.slice(0, 12),
+      );
+    }
+    for (const app of ["claude", "codex"])
+      console.log(
+        execFileSync(tool(app), ["--version"], { encoding: "utf8" }).trim(),
+      );
+    const auth = spawnSync(tool("claude"), ["auth", "status"], {
+      env: claudeEnv(),
+      encoding: "utf8",
+    });
+    const info = JSON.parse(auth.stdout || "{}");
+    console.log(
+      "Claude authentication: " +
+        (info.loggedIn
+          ? [info.authMethod, info.subscriptionType].filter(Boolean).join(" / ")
+          : "sign-in required"),
+    );
+    const codex = spawnSync(tool("codex"), ["login", "status"], {
+      encoding: "utf8",
+    });
+    console.log((codex.stdout + codex.stderr).trim());
+    if (values.live) {
+      const scratch = mkdtempSync(join(tmpdir(), "pipeline-doctor-"));
+      const shape = z.strictObject({ ready: z.boolean() });
+      try {
+        for (const [role, pin] of Object.entries(cfg.models)) {
+          const prompt =
+            "Local installation check. Return ready=true. Do not use any workspace files.";
+          const result =
+            role === "reviewer"
+              ? await codexRun(pin, scratch, prompt, shape)
+              : await claudeRun(pin, scratch, prompt, shape, false);
+          if (!result.ready) throw Error(role + " probe failed");
+          console.log(role + " live probe passed");
+        }
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+    return;
+  }
+  if (!id || !["start-development", "quality-gate", "status"].includes(cmd))
+    throw Error(usage);
+  if (
+    (values["approve-ui"] && values["approve-final"]) ||
+    (cmd !== "quality-gate" &&
+      (values["approve-ui"] || values["approve-final"])) ||
+    (cmd !== "start-development" && (rest.length || values.base)) ||
+    (cmd === "quality-gate" && values.note && !values["approve-ui"])
+  )
+    throw Error(usage);
+  const root = realpathSync(git(process.cwd(), "rev-parse", "--show-toplevel"));
+  const flow = new Workflow(root, id, rest.join(" ") || undefined, values.base);
+  if (cmd === "start-development") {
+    if (values.note) flow.clarify(values.note);
+    await flow.run("development");
+  } else if (cmd === "quality-gate") {
+    if (values["approve-final"]) flow.approveFinal();
+    else {
+      if (values["approve-ui"]) flow.approveUI(values.note);
+      await flow.run("quality");
+    }
+  }
+  show(flow);
+  if (flow.state.next === "needs-human") process.exitCode = 2;
+}
+main().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

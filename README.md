@@ -1,0 +1,97 @@
+# Engineering Pipeline
+
+Run feature development and independent quality review from two commands in Claude Code. The pipeline starts a fresh provider session for each stage and records its evidence in the feature directory.
+
+| Stage | Skill | Default model | Effort |
+| --- | --- | --- | --- |
+| Specify, design and plan | TLC Spec-Driven | Claude Fable 5.2 | xhigh |
+| Implement each planned batch | TLC Spec-Driven | Claude Opus 5.5 | xhigh |
+| Independently verify the implementation | TLC Spec-Driven | Claude Fable 5.2 | xhigh |
+| Review behavior and UX, then recheck repairs | Branch Breaker | GPT-6.2 Astra | xhigh |
+| Fix verified findings using the original contract | TLC Spec-Driven | Claude Opus 5.5 | xhigh |
+| Review the final diff in a fresh session | The Judge | GPT-6.2 Astra | xhigh |
+
+## Install on a Mac
+
+Use a permanent location for the clone. The installer links Claude Code's two user skills and the command-line launcher to it.
+
+```sh
+gh repo clone GustavoEmmel/engineering-pipeline
+cd engineering-pipeline
+./install.sh
+```
+
+Git and Python 3 are required. Node.js 22+ and npm are used to install the locked TypeScript, LangGraph.js, Claude Code and Codex dependencies. If Node is missing or older, the installer can use Homebrew to install Node 22. With no Homebrew, install Node 22+ first. GitHub access is required for this private repository. The installer can be rerun from the same checkout.
+
+### Provider accounts
+
+```sh
+~/.local/bin/engineering-pipeline login claude
+~/.local/bin/engineering-pipeline login codex
+~/.local/bin/engineering-pipeline doctor --live
+```
+
+Claude login opens the official subscription sign-in and saves the pipeline's separate CLI profile under `~/.config/engineering-pipeline/claude`. This lets Max subscribers select their subscription even when the system CLI uses Console API billing. Until that profile exists, the worker uses the current CLI credentials. Codex uses its local ChatGPT sign-in. The portable repository contains only configuration and code. Each machine needs its own provider sign-in. The optional live check sends a small request to each pin and consumes provider usage. Plain `doctor` checks installation, identities and pins offline.
+
+## Use from Claude Code
+
+Open a fresh local Claude Code session in the target Git checkout. Start with a feature description and a short ID.
+
+```text
+/start-development customer-search Search all customer records, including unloaded pages.
+```
+
+Fable writes the requirements, acceptance criteria, design, implementation contract and ordered tasks. Opus implements each batch and records test evidence. Fable independently checks the result. If requirements need clarification, answer in Claude Code and resume the same feature. Once verification passes, validate the product and UI yourself.
+
+```text
+/quality-gate customer-search I checked and approve the UI. An empty search should show all records.
+```
+
+LangGraph sends the accepted scope and current code to Astra. Confirmed findings go to Opus with the original implementation contract. A fresh Astra session checks each repair. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
+
+### CLI equivalents
+
+```sh
+pipeline="$HOME/.local/bin/engineering-pipeline"
+"$pipeline" start-development customer-search "Search all customer records" --base origin/main
+"$pipeline" status customer-search
+"$pipeline" start-development customer-search --note "Include archived records"
+"$pipeline" quality-gate customer-search --approve-ui --note "Empty query shows all records"
+"$pipeline" quality-gate customer-search
+"$pipeline" quality-gate customer-search --approve-final
+```
+
+Use `--note` during development for clarification. For a quality review, attach accepted changes to explicit UI approval. Use `--approve-final` after reading the reports. The default comparison base is the merge base with the remote default branch, or the starting HEAD in a local-only repository. Supply `--base` when targeting another branch.
+
+### Reports and recovery
+
+Feature files live under `.specs/features/<id>/`. The folder includes `implementation-contract.md`, `acceptance-criteria.md`, `proofs.md`, `human-approval.json` and numbered reports under `quality-gate/`. Reports record the exact model ID, effort and upstream skill revision. The Judge operates locally on the checkout before publication. Security review covers defensive source checks. Each Codex reviewer gets a disposable writable workspace for tests, with the project available for reading. Material checks that its local environment cannot run must be recorded as gaps.
+
+Checkpoints live in the checkout's Git administrative directory under `engineering-pipeline/`. Resume a provider interruption by invoking the same phase and feature ID. Completed stages are skipped. A partially executed development task inspects the existing files before continuing. A change to the reviewed code, accepted spec or criteria requires renewed UI approval and a fresh quality pass. Git-ignored files and files outside the checkout are outside the approval fingerprint. Preserve the original implementation contract for the lifetime of the feature. Use a new feature for a replacement contract. Nothing in the pipeline pushes, posts reviews or merges automatically.
+
+## Change a model
+
+Edit `pipeline.yaml` in this clone. Each of the three role entries takes a full provider model ID and effort. The next invocation reads the file, including when resuming a checkpoint. A running invocation keeps its initial settings. Run `~/.local/bin/engineering-pipeline doctor --live` to validate your choices. Commit and push the file if other machines should install the new defaults.
+
+Claude receives its model and effort explicitly, with a role-specific model allowlist and fallback disabled. Its result must report usage of the configured model. Codex checks the model catalog, requests the exact model and effort, disables provider model substitution and checks the resolved thread before sending the assignment. A reroute or provider error stops the stage. Provider IDs identify the version exposed by the service. The pipeline owns delegation and disables built-in agent tools for its workers.
+
+## Check and update skills
+
+From this clone, run:
+
+```sh
+./update-skills.sh --check
+./update-skills.sh
+```
+
+The check reports each installed tree and the latest upstream tree. Exit 0 means current, 10 means updates exist, and any other failure signals an error. The update stages complete skill bundles and replaces `skills.lock.json` only after all three are available. New features use the updated skills. Checkpointed features keep their original skill trees. Keep the cache under `.pipeline/` for active features. Reinstalling in a new clone restores the checked-in lock. Commit and push `skills.lock.json` to reproduce an update on another Mac. Your general Claude and Codex skill libraries are managed independently.
+
+TLC Spec-Driven and The Judge come from the [Tech Leads Club catalog](https://github.com/tech-leads-club/agent-skills). Branch Breaker comes from [GustavoEmmel/branch-breaker](https://github.com/GustavoEmmel/branch-breaker).
+
+## Development checks
+
+```sh
+npm test
+```
+
+The test suite exercises model routing, context handoff, repair budgets, evidence checks, checkpoint recovery and revision-bound approvals using isolated local Git repositories.

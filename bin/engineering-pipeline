@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+entry=$0
+while [ -L "$entry" ]; do
+  link=$(readlink "$entry")
+  case "$link" in /*) entry=$link ;; *) entry=$(dirname "$entry")/$link ;; esac
+done
+root=$(CDPATH= cd -P "$(dirname "$entry")/.." && pwd)
+runtime="$root/.pipeline/node"
+[ -x "$runtime" ] || runtime=node
+export PATH="$(dirname "$(command -v "$runtime")"):$PATH"
+exec python3 "$root/scripts/launch.py" "$runtime" "$root/dist/cli.js" "$@"

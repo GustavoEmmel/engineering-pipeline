@@ -1,0 +1,14 @@
+{
+  "tlc-spec-driven": {
+    "commit": "dfcc75e2e0da06c9696be0a515ebb143c78db598",
+    "tree": "5b5c5712e1ce79e4e787d17438bb418d2e594137"
+  },
+  "branch-breaker": {
+    "commit": "4f44d97697ad7e98f23201ebddb4a834b5f33859",
+    "tree": "26ae82d6a0b04471648ecd05ddc4602f9ffbaecb"
+  },
+  "the-judge": {
+    "commit": "dfcc75e2e0da06c9696be0a515ebb143c78db598",
+    "tree": "db42ec62a93a0b7c9ca9abb00db6145e3b91e998"
+  }
+}

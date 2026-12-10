@@ -1,0 +1,17 @@
+{
+  "tlc-spec-driven": {
+    "repo": "tech-leads-club/agent-skills",
+    "branch": "main",
+    "path": "packages/skills-catalog/skills/(development)/tlc-spec-driven"
+  },
+  "branch-breaker": {
+    "repo": "GustavoEmmel/branch-breaker",
+    "branch": "main",
+    "path": "."
+  },
+  "the-judge": {
+    "repo": "tech-leads-club/agent-skills",
+    "branch": "main",
+    "path": "packages/skills-catalog/skills/(quality)/the-judge"
+  }
+}
