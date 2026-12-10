@@ -21,7 +21,7 @@ import {
 } from "./config.js";
 import { claudeEnv, claudeRun, codexRun, profileDir } from "./providers.js";
 import { modelHistory, writeModelAudit } from "./audit.js";
-import { Workflow, git } from "./workflow.js";
+import { Workflow, git, featureDirectory } from "./workflow.js";
 
 const usage = `engineering-pipeline doctor [--live]
 engineering-pipeline login [claude|codex]
@@ -147,21 +147,27 @@ async function main() {
     (cmd === "quality-gate" && values.note && !values["approve-ui"])
   )
     throw Error(usage);
-  const root = realpathSync(git(process.cwd(), "rev-parse", "--show-toplevel"));
-  const flow = new Workflow(root, id, rest.join(" ") || undefined, values.base);
   if (cmd === "models") {
-    const rows = modelHistory(flow.dir);
-    if (rows.length) {
-      if (!existsSync(join(flow.dir, "model-audit.md")))
-        writeModelAudit(flow.dir);
-      console.table(rows.map(({ file, ...row }) => row));
-      console.log("Audit file: " + join(flow.dir, "model-audit.md"));
-    } else console.log("No provider audit records for this feature yet.");
-    console.log(
-      "Provider evidence: " + join(flow.dir, "quality-gate", "models"),
+    const project = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+    });
+    const dir = featureDirectory(
+      realpathSync(
+        project.status === 0 ? project.stdout.trim() : process.cwd(),
+      ),
+      id,
     );
+    const rows = modelHistory(dir);
+    if (rows.length) {
+      if (!existsSync(join(dir, "model-audit.md"))) writeModelAudit(dir);
+      console.table(rows.map(({ file, ...row }) => row));
+      console.log("Audit file: " + join(dir, "model-audit.md"));
+    } else console.log("No provider audit records for this feature yet.");
+    console.log("Provider evidence: " + join(dir, "quality-gate", "models"));
     return;
   }
+  const root = realpathSync(git(process.cwd(), "rev-parse", "--show-toplevel"));
+  const flow = new Workflow(root, id, rest.join(" ") || undefined, values.base);
   if (cmd === "start-development") {
     if (values.note) flow.clarify(values.note);
     await flow.run("development");

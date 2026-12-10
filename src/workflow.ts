@@ -122,6 +122,23 @@ export interface State {
   message: string;
   waitingAt?: Stage;
 }
+export function featureDirectory(root: string, id: string) {
+  if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(id))
+    throw Error("Feature ID must use lowercase letters, digits and hyphens.");
+
+  // Refuse redirected artifact directories in the target project.
+  for (const folder of [
+    ".specs",
+    ".specs/features",
+    ".specs/features/" + id,
+    ".specs/features/" + id + "/quality-gate",
+  ]) {
+    const p = join(root, folder);
+    if (existsSync(p) && realpathSync(p) !== p)
+      throw Error("Unexpected symlink: " + p);
+  }
+  return join(root, ".specs/features", id);
+}
 export class Workflow {
   readonly dir: string;
   readonly stateFile: string;
@@ -134,9 +151,7 @@ export class Workflow {
     base?: string,
     readonly providers = realProviders,
   ) {
-    if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(id))
-      throw Error("Feature ID must use lowercase letters, digits and hyphens.");
-    this.dir = join(root, ".specs/features", id);
+    this.dir = featureDirectory(root, id);
     this.stateFile = resolve(
       root,
       git(
@@ -146,17 +161,6 @@ export class Workflow {
         "engineering-pipeline/" + id + ".json",
       ),
     );
-    // Refuse redirected artifact directories in the target project.
-    for (const folder of [
-      ".specs",
-      ".specs/features",
-      ".specs/features/" + id,
-      ".specs/features/" + id + "/quality-gate",
-    ]) {
-      const p = join(root, folder);
-      if (existsSync(p) && realpathSync(p) !== p)
-        throw Error("Unexpected symlink: " + p);
-    }
     const branch = git(root, "rev-parse", "--abbrev-ref", "HEAD");
     if (existsSync(this.stateFile)) {
       this.state = JSON.parse(textFile(this.stateFile));
