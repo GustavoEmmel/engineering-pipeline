@@ -49,7 +49,7 @@ const findings = {
     },
   ],
 };
-function fixture(t, reviews = [], worker = () => done, verification = pass) {
+function fixture(t, reviews = [], worker = () => done, verification = pass, planned = plan) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pipeline-flow-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
@@ -71,7 +71,7 @@ function fixture(t, reviews = [], worker = () => done, verification = pass) {
       calls.push({ pin, prompt });
       if (write) return schema.parse(worker(prompt));
       return schema.parse(
-        prompt.includes("ordered, independently") ? plan : verification,
+        prompt.includes("ordered, independently") ? planned : verification,
       );
     },
     async codex(pin, cwd, prompt, schema) {
@@ -306,4 +306,49 @@ test("checkpoints created before approval gates pause before any remaining write
   resumed.save();
   assert.equal(await resumed.run("quality"), "await-fixes");
   assert.equal(calls.length, 5);
+});
+
+test("checking off an approved task keeps the next worker running and preserves the evidence gate", async (t) => {
+  const checklist = { ...plan, tasks: ["First\n- [ ] Guard passes", "Second"] };
+  let taskFile;
+  const { flow } = fixture(t, [], () => {
+    writeFileSync(taskFile, readFileSync(taskFile, "utf8").replace("- [ ] Guard", "- [x] Guard"));
+    return done;
+  }, pass, checklist);
+  await approveDevelopment(flow);
+  taskFile = join(flow.dir, "tasks.md");
+  assert.equal(await flow.run("development"), "await-ui");
+  assert.equal(flow.state.task, 2);
+  assert.match(readFileSync(taskFile, "utf8"), /- \[x\] Guard passes/);
+});
+
+test("changing the approved text during the final worker blocks completion", async (t) => {
+  const checklist = { ...plan, tasks: ["Only task\n- [ ] Guard passes"] };
+  let taskFile;
+  const { flow } = fixture(t, [], () => {
+    writeFileSync(taskFile, "1. Only task\n- [x] Guard optional\n");
+    return done;
+  }, pass, checklist);
+  await approveDevelopment(flow);
+  taskFile = join(flow.dir, "tasks.md");
+  await assert.rejects(flow.run("development"), /changed/);
+  assert.equal(flow.state.task, 0);
+});
+
+test("progress ticks cannot change fenced examples, future tasks, or the draft before approval", async (t) => {
+  const planned = { ...plan, tasks: ["First\n- [ ] Ready\n```md\n- [ ] Example\n```", "Second\n- [ ] Later"] };
+  const { flow } = fixture(t, [], () => done, pass, planned);
+  await flow.run("development");
+  const file = join(flow.dir, "tasks.md");
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, original.replace("[ ] Ready", "[x] Ready"));
+  assert.throws(() => flow.approvePlan(), /changed/);
+  writeFileSync(file, original);
+  flow.approvePlan();
+  flow.approveTasks();
+  for (const item of ["Example", "Later"]) {
+    writeFileSync(file, original.replace(`[ ] ${item}`, `[X] ${item}`));
+    await assert.rejects(flow.run("development"), /changed/);
+    assert.equal(flow.state.task, 0);
+  }
 });

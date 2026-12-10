@@ -115,6 +115,30 @@ const documents = {
 const taskList = (tasks: string[]) =>
   tasks.map((task, index) => `${index + 1}. ${task}`).join("\n") + "\n";
 
+// A checked item records execution evidence. All approved wording, examples and future tasks stay exact.
+function matchesTaskList(tasks: string[], actual: string, activeTask?: number) {
+  const expected = taskList(tasks);
+  if (actual === expected) return true;
+  if (activeTask === undefined) return false;
+
+  const approved = expected.split("\n");
+  const current = actual.split("\n");
+  if (current.length !== approved.length) return false;
+  const allowedLines = taskList(tasks.slice(0, activeTask + 1)).split("\n").length - 1;
+  let fence = "";
+  return approved.every((line, index) => {
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (delimiter) {
+      const [, marks, rest] = delimiter;
+      if (!fence) fence = marks;
+      else if (marks.startsWith(fence) && !rest.trim()) fence = "";
+    }
+    if (line === current[index]) return true;
+    if (fence || index >= allowedLines) return false;
+    return current[index].replace(/^( {0,3}[-*+][ \t]+)\[[xX]\](?=[ \t])/, "$1[ ]") === line;
+  });
+}
+
 export interface State {
   version: 1;
   branch: string;
@@ -306,16 +330,16 @@ export class Workflow {
       data,
     );
   }
-  planRevision() {
+  planRevision(activeTask?: number) {
     const plan = this.state.plan;
     if (!plan) throw Error("No plan is ready for approval.");
     const files = Object.entries(documents) as [keyof typeof documents, string][];
     if (
       files.some(([key, file]) => textFile(join(this.dir, file)) !== plan[key] + "\n") ||
-      textFile(join(this.dir, "tasks.md")) !== taskList(plan.tasks)
+      !matchesTaskList(plan.tasks, textFile(join(this.dir, "tasks.md")), activeTask)
     )
       throw Error(
-        "The plan or task files changed. Restore the generated files or request a revised draft before implementation.",
+        "The plan or task files changed. Show the differences to the user and ask how to proceed.",
       );
     return hash(JSON.stringify(plan));
   }
@@ -535,10 +559,11 @@ export class Workflow {
       let partialRepair = false;
       let repairBase: string | undefined;
       if (stage === "implement") {
-        const revision = this.planRevision();
+        const revision = this.planRevision(s.task);
         if (s.planApproval !== revision || s.taskApproval !== revision)
           throw Error("Approve the plan and tasks before implementation.");
-        task = s.plan!.tasks[s.task];
+        task = s.plan!.tasks[s.task] +
+          "\nIn tasks.md you may tick verified checklist items for this batch. Keep the approved wording and future tasks intact. Return the evidence for each completed check.";
       } else {
         const proposal = this.checkFixProposal();
         const review = s.review!;
@@ -567,7 +592,8 @@ export class Workflow {
         observe,
       );
       output = p;
-      this.context();
+      if (stage === "implement") this.planRevision(s.task);
+      else this.context();
       if (
         !p.summary.trim() ||
         (p.status !== "blocked" && !p.evidence.some((v) => v.trim()))

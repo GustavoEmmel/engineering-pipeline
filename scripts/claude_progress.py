@@ -22,17 +22,45 @@ CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 CHUNK_SIZE = 8192
 
 
+LAUNCHERS = {
+    "engineering-pipeline",
+    str(Path.home() / LAUNCHER_PATH),
+    *(f"{home}/{LAUNCHER_PATH}" for home in ("$HOME", "${HOME}", "~")),
+}
+WORKER_COMMANDS = {"start-development", "quality-gate"}
+
+
 def invocation(command):
     try:
-        args = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        args = list(lexer)
     except ValueError:
         return []
-    launchers = {
-        "engineering-pipeline",
-        str(Path.home() / LAUNCHER_PATH),
-        *(f"{home}/{LAUNCHER_PATH}" for home in ("$HOME", "${HOME}", "~")),
-    }
-    return args[1:] if args and args[0] in launchers else []
+    if args[:1] == ["cd"]:
+        separator = 3 if args[1:2] == ["--"] else 2
+        if args[separator:separator + 1] != ["&&"]:
+            return []
+        args = args[separator + 1:]
+    return args[1:] if args and args[0] in LAUNCHERS else []
+
+
+def launches_worker(command):
+    # Eagerly attach while setup commands run. Quoted separators are ordinary arguments.
+    lexer = shlex.shlex(command, posix=False, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+        for i, token in enumerate(tokens[:-1]):
+            if i and tokens[i - 1] not in ("&&", "||", ";"):
+                continue
+            argv = shlex.split(token + " " + tokens[i + 1])
+            if len(argv) == 2 and argv[0] in LAUNCHERS and argv[1] in WORKER_COMMANDS:
+                return True
+    except ValueError:
+        pass
+    return False
 
 
 @contextmanager
@@ -57,13 +85,62 @@ def save(path, state):
     staging.replace(path)
 
 
-def follow(session):
+def task_log(raw_path, session):
+    if not isinstance(raw_path, str):
+        return None
+    log = Path(raw_path)
+    if (not log.is_absolute() or ".." in log.parts or log.parts[-3:-1] != (session, "tasks")
+            or not re.fullmatch(r"[A-Za-z0-9_-]+\.output", log.name)):
+        return None
+    return log
+
+
+def attach(session, log, *, from_launch=False):
+    with session_file(session) as path:
+        state = load(path)
+        if state and Path(state["log"]).resolve() == log.resolve():
+            return
+        if state and not state.get("ended"):
+            raise ValueError("A different pipeline task is still attached to this chat.")
+        if not from_launch and (not log.is_file() or log.is_symlink() or log.stat().st_uid != os.getuid()):
+            raise ValueError("The task output file is unavailable. Check the path returned by Bash and retry.")
+        save(path, {"id": log.stem, "log": str(log), "offset": 0})
+
+
+def attach_worker_output():
+    # Claude passes its session to Bash. Its actual stdout identifies the native task
+    # even when shell wrappers hide the launcher from the PostToolUse hook.
+    try:
+        session = str(uuid.UUID(os.environ.get("CLAUDE_CODE_SESSION_ID", "")))
+    except ValueError:
+        return
+    for fd in (1, 2):
+        try:
+            if sys.platform == "darwin":
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+                filename = os.fsdecode(raw)
+            else:
+                filename = os.readlink(f"/proc/self/fd/{fd}")
+            log = task_log(filename, session)
+            if log and os.path.samestat(os.fstat(fd), log.stat()):
+                attach(session, log)
+                return
+        except OSError:
+            continue
+
+
+def follow(session, raw_path=None):
+    if raw_path is not None:
+        log = task_log(raw_path, session)
+        if log is None:
+            raise ValueError("Use the exact Bash task output path from this Claude session.")
+        attach(session, log)
     deadline = time.monotonic() + 8
     while True:
         with session_file(session) as path:
             state = load(path)
             if state is None:
-                return "No Claude Code progress task is attached. Use the Bash task's output file if the skill hooks are unavailable."
+                return "No task attached. Repeat claude-progress with the same session ID and the output path returned by the launch."
             if state.get("ended"):
                 return ENDED
             try:
@@ -97,13 +174,16 @@ def hook(event, session):
     args = invocation(tool_input.get("command", ""))
     follow_args = ["claude-progress", session]
     command = f"{LAUNCHER} claude-progress {session}"
-    instruction = f"Follow the attached pipeline with one foreground Bash call: {command}"
+    instruction = f"Continue this turn with one foreground Bash call: {command}"
+    following = args == follow_args or (
+        len(args) == 3 and args[:2] == follow_args and task_log(args[2], session) is not None
+    )
 
     if kind == "PostToolUse":
         response = event.get("tool_response", {})
         if not isinstance(response, dict):
             return {}
-        if args == follow_args:
+        if following:
             output = response.get("stdout", "").splitlines()
             if not output or output[-1] not in (RUNNING, ENDED):
                 return {}
@@ -118,26 +198,26 @@ def hook(event, session):
                             return {}
                         state["reported"] = [*recent[-7:], tool_id]
                         save(path, state)
+            visible = "\n".join(line for line in output[:-1] if line.strip())
+            guidance = instruction
+            if output[-1] == ENDED:
+                guidance = ("Report the result or blocker in this chat now. If the checkpoint requires a decision, "
+                            "ask the user here and wait for their reply.")
+            elif visible:
+                guidance = ("Tell the user what the worker is doing in this chat before the next progress check. "
+                            "Surface issues promptly and skip repeated heartbeats. " + instruction)
             result = {"hookSpecificOutput": {
                 "hookEventName": kind,
-                "additionalContext": instruction if output[-1] == RUNNING else
-                    "The pipeline invocation ended. Read the checkpoint in the output and request any required approval from the user.",
+                "additionalContext": guidance,
             }}
-            visible = "\n".join(line[:460] for line in output[:-1] if line.strip())[:3000]
             if visible:
                 result["systemMessage"] = "Engineering Pipeline\n" + visible
             return result
         task_id = response.get("backgroundTaskId")
-        raw_path = response.get("backgroundOutputPath")
-        if args[:1] not in (["start-development"], ["quality-gate"]) or not task_id or not raw_path:
+        log = task_log(response.get("backgroundOutputPath"), session)
+        if log is None or log.stem != task_id or not launches_worker(tool_input.get("command", "")):
             return {}
-        log = Path(raw_path)
-        if log.parts[-3:] != (session, "tasks", f"{task_id}.output") or not log.is_absolute():
-            return {}
-        with session_file(session) as path:
-            state = load(path)
-            if state is None or state["id"] != task_id:
-                save(path, {"id": task_id, "log": str(log), "offset": 0})
+        attach(session, log, from_launch=True)
         return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": instruction}}
 
     with session_file(session) as path:
@@ -145,8 +225,8 @@ def hook(event, session):
         if state is None or state.get("ended"):
             return {}
         if kind == "PreToolUse":
-            if args == follow_args and not tool_input.get("run_in_background"):
-                if tool_input.get("command", "").strip() == command:
+            if following and (len(args) == 2 or args[2] == state["log"]) and not tool_input.get("run_in_background"):
+                if tool_input.get("command", "").strip() in (command, command + " " + shlex.quote(state["log"])):
                     return {"hookSpecificOutput": {
                         "hookEventName": kind,
                         "permissionDecision": "allow",
@@ -168,7 +248,12 @@ def hook(event, session):
 
 def main():
     if sys.argv[1] == "claude-progress":
-        print(follow(str(uuid.UUID(sys.argv[2]))))
+        if len(sys.argv) not in (3, 4):
+            sys.exit("Usage: claude-progress SESSION_ID [BASH_OUTPUT_PATH]")
+        try:
+            print(follow(str(uuid.UUID(sys.argv[2])), *sys.argv[3:]))
+        except ValueError as error:
+            sys.exit(str(error))
     else:
         event = json.load(sys.stdin)
         try:

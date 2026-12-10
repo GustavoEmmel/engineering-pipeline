@@ -160,7 +160,20 @@ export async function claudeRun<T extends z.ZodType>(
               "Claude reported an unexpected model: " + event.message.model,
             );
           for (const part of event.message.content ?? []) {
-            if (part.type === "tool_use") progress.activity("Using " + part.name);
+            if (part.type === "tool_use") {
+              const input = part.input ?? {};
+              const target =
+                input.file_path ??
+                input.pattern ??
+                input.command ??
+                input.description ??
+                "";
+              progress.activity(
+                ("Using " + part.name + " " + String(target).split("\n")[0])
+                  .slice(0, 160)
+                  .trimEnd(),
+              );
+            }
             if (
               part.type === "text" &&
               (!streamedMessageId || event.message.id !== streamedMessageId)

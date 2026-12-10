@@ -41,7 +41,9 @@ Open a fresh local Claude Code session in the target Git checkout. Start with a 
 /start-development customer-search Search all customer records, including unloaded pages.
 ```
 
-Fable drafts the requirements, acceptance criteria, design, implementation contract and ordered tasks. Claude Code presents the plan for your approval, followed by a separate approval of the task list. Give feedback in the same chat to request a revised draft. Opus begins implementation after both approvals. Fable independently checks the result and pauses for your decision if it proposes fixes. Once verification passes, validate the product and UI yourself.
+The launching chat follows each worker through its checkpoint, including workers started by a plain-text approval or revision request. Claude reports progress during the run and brings the next decision back to that chat. Each worker registers its session and Bash output file when it starts, including on retries. The foreground progress check follows that file through completion.
+
+Fable drafts the requirements, acceptance criteria, design, implementation contract and ordered tasks. Claude Code presents the plan for your approval, followed by a separate approval of the task list. Give feedback in the same chat to request a revised draft. Opus begins implementation after both approvals. During implementation it can tick checklist items for the current batch. The runner requires completion evidence to advance and checks the approved task wording after every batch. Fable independently checks the result and pauses for your decision if it proposes fixes. Once verification passes, validate the product and UI yourself.
 
 ```text
 /quality-gate customer-search I checked and approve the UI. An empty search should show all records.

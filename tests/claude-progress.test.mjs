@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const launcher = new URL("../bin/engineering-pipeline", import.meta.url);
 
-test("Claude receives incremental progress and keeps the turn open until the pipeline exits", (t) => {
+function chatFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "pipeline-chat-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const session = "dd9f3dac-247e-46ec-845b-2b55b11514e3";
@@ -35,6 +35,11 @@ test("Claude receives incremental progress and keeps the turn open until the pip
     })) || "{}");
   }
 
+  return { root, env, session, taskDir, taskId, log, worker, follow, invoke, hook };
+}
+
+test("Claude receives incremental progress and keeps the turn open until the pipeline exits", (t) => {
+  const { session, taskId, log, worker, follow, invoke, hook } = chatFixture(t);
   writeFileSync(log, "Starting branch-breaker\n[gpt-6.2-astra] Checking the accepted scope\n");
   hook("PostToolUse", {
     tool_name: "Bash",
@@ -80,4 +85,104 @@ test("Claude receives incremental progress and keeps the turn open until the pip
     tool_name: "Bash",
     tool_input: { command: `git status ${join(homedir(), "example")}` },
   }), {});
+});
+
+test("a Desktop revision launched after cd follows the new task through its own approval", (t) => {
+  const { session, taskDir, taskId, log, worker, follow, invoke, hook } = chatFixture(t);
+  function launch(command, id, path) {
+    return hook("PostToolUse", {
+      tool_name: "Bash",
+      tool_input: { command, run_in_background: true },
+      tool_response: { backgroundTaskId: id, backgroundOutputPath: path },
+    });
+  }
+
+  writeFileSync(log, "await-tasks · example\nPipeline exited with code 0\n");
+  launch(worker, taskId, log);
+  assert.match(invoke(["claude-progress", session]), /progress · ended/);
+  const next = join(taskDir, "revision.output");
+  writeFileSync(next, "Starting plan · Fable\n");
+  const cmd = `cd "/tmp/repo with spaces" && "$HOME/.local/bin/engineering-pipeline" start-development example --note 'Use light stack; skip make local-down && make local'`;
+  launch(cmd, "revision", next);
+  const first = invoke(["claude-progress", session]);
+  assert.match(first, /Starting plan · Fable[\s\S]*progress · running/);
+  const notice = hook("PostToolUse", { tool_name: "Bash", tool_input: { command: follow }, tool_response: { stdout: first } });
+  assert.match(notice.hookSpecificOutput.additionalContext, /in this chat/);
+  assert.equal(hook("Stop", { background_tasks: [{ id: "revision" }] }).decision, "block");
+  appendFileSync(next, "await-plan · example\nPipeline exited with code 0\n");
+  assert.match(invoke(["claude-progress", session]), /await-plan · example[\s\S]*progress · ended/);
+  assert.deepEqual(hook("Stop", { background_tasks: [] }), {});
+});
+
+test("the first foreground check can bind the exact Bash output even when the launch hook was missed", (t) => {
+  const { session, taskDir, taskId, log, worker, invoke, hook } = chatFixture(t);
+  writeFileSync(log, "Pipeline exited with code 0\n");
+  hook("PostToolUse", {
+    tool_input: { command: worker },
+    tool_response: { backgroundTaskId: taskId, backgroundOutputPath: log },
+  });
+  invoke(["claude-progress", session]);
+  const next = join(taskDir, "fix.output");
+  writeFileSync(next, "Starting verification\n");
+  assert.match(invoke(["claude-progress", session, next]), /Starting verification[\s\S]*progress · running/);
+  assert.equal(hook("Stop", { background_tasks: [{ id: "fix" }] }).decision, "block");
+  appendFileSync(next, "needs-human · example\nPipeline exited with code 2\n");
+  assert.match(invoke(["claude-progress", session, next]), /needs-human · example[\s\S]*progress · ended/);
+});
+
+test("a missing task file leaves the watcher unattached", (t) => {
+  const { session, taskDir, invoke } = chatFixture(t);
+  assert.throws(() => invoke(["claude-progress", session, join(taskDir, "missing.output")]), /output file is unavailable/i);
+  assert.match(invoke(["claude-progress", session]), /No task attached/);
+});
+
+test("a chained repair and resume attaches as soon as Bash returns the task", (t) => {
+  const { session, worker, taskId, log, hook, invoke } = chatFixture(t);
+  const launch = command => hook("PostToolUse", {
+    tool_input: { command, run_in_background: true },
+    tool_response: { backgroundTaskId: taskId, backgroundOutputPath: log },
+  });
+  writeFileSync(log, "Starting implement 2/4\n");
+  assert.deepEqual(launch(`echo 'repair && ${worker}'`), {});
+  launch(`sed -i '' 's/old/new/' tasks.md && ! grep -q old tasks.md && ${worker}`);
+  assert.equal(hook("Stop", { background_tasks: [{ id: taskId }] }).decision, "block");
+  assert.match(invoke(["claude-progress", session]), /Starting implement 2\/4/);
+});
+
+test("the executable attaches its own Desktop output even behind an opaque shell wrapper", (t) => {
+  const { root, env, session, taskDir, taskId, log, worker, hook, invoke } = chatFixture(t);
+  writeFileSync(log, "Pipeline exited with code 0\n");
+  hook("PostToolUse", { tool_input: { command: worker },
+    tool_response: { backgroundTaskId: taskId, backgroundOutputPath: log } });
+  invoke(["claude-progress", session]);
+  const next = join(taskDir, "real-worker.output");
+  const out = openSync(next, "w");
+  try {
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: root }).status, 0);
+    const launched = spawnSync("sh", ["-c", 'runner=$1; "$runner" start-development INVALID', "sh", fileURLToPath(launcher)], {
+      cwd: root, env: { ...env, CLAUDE_CODE_SESSION_ID: session }, stdio: ["ignore", out, out],
+    });
+    assert.equal(launched.status, 1);
+  } finally {
+    closeSync(out);
+  }
+  assert.equal(hook("Stop", { background_tasks: [] }).decision, "block");
+  assert.match(invoke(["claude-progress", session]), /Feature ID[\s\S]*Pipeline exited with code 1[\s\S]*progress · ended/);
+  assert.deepEqual(hook("Stop", { background_tasks: [] }), {});
+});
+
+test("a launcher error before Node starts is reported to the attached Desktop chat", (t) => {
+  const { root, env, session, log, invoke, hook } = chatFixture(t);
+  const out = openSync(log, "w");
+  try {
+    const result = spawnSync(fileURLToPath(launcher), ["quality-gate", "example"], {
+      cwd: root, env: { ...env, CLAUDE_CODE_SESSION_ID: session, GIT_CEILING_DIRECTORIES: root },
+      stdio: ["ignore", out, out],
+    });
+    assert.notEqual(result.status, 0);
+  } finally {
+    closeSync(out);
+  }
+  assert.equal(hook("Stop", {}).decision, "block");
+  assert.match(invoke(["claude-progress", session]), /git repository[\s\S]*Pipeline exited with code 1[\s\S]*progress · ended/);
 });
