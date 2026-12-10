@@ -20,6 +20,7 @@ import {
   type Skill,
   type Role,
 } from "./config.js";
+import { auditAttempt } from "./audit.js";
 import { claudeRun, codexRun } from "./providers.js";
 
 export const planSchema = z.strictObject({
@@ -30,6 +31,13 @@ export const planSchema = z.strictObject({
   acceptance: z.string(),
   contract: z.string(),
   tasks: z.array(z.string()),
+  qaFocus: z.array(
+    z.enum([
+      "UX and accessibility",
+      "data integrity",
+      "performance and resilience",
+    ]),
+  ),
 });
 const workSchema = z.strictObject({
   status: z.enum(["done", "blocked", "disputed"]),
@@ -344,7 +352,10 @@ export class Workflow {
     this.state.waitingAt = stage;
     this.state.next = "needs-human";
   }
-  async advance(stage: Stage) {
+  async advance(
+    stage: Stage,
+    handoff: { scope: string; base: string; previous: string },
+  ) {
     const s = this.state;
     const reviewing = ["branch-breaker", "regression", "the-judge"].includes(
       stage,
@@ -376,18 +387,21 @@ export class Workflow {
     console.error(stage + " · " + pin.model + " · " + pin.effort);
     let output: unknown;
     if (reviewing || stage === "fix") this.checkRevision();
+    const observe = auditAttempt(this.dir, stage, pin);
     if (stage === "plan") {
       const p = await this.providers.claude(
         pin,
         this.root,
         skillPrompt +
-          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. Return markdown in the respective fields. If a product decision is required, return blocked with the actual question.\nFeature: " +
+          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. Select specialist QA tracks in qaFocus only for material risks beyond general functional QA. Use an empty array for routine changes. Return markdown in the respective fields. If a product decision is required, return blocked with the actual question.\nFeature: " +
           s.brief +
           "\nHuman clarifications: " +
           s.notes,
         planSchema,
         false,
         bundle,
+        false,
+        observe,
       );
       output = p;
       if (p.status === "blocked") this.stop(stage, p.summary);
@@ -421,12 +435,14 @@ export class Workflow {
         this.root,
         skillPrompt +
           "\nImplement this assigned batch or address the supplied findings. Inspect current code first in case a previous attempt was interrupted. Use the original implementation contract. Preserve unrelated edits, the spec, and tests. Execute applicable tests. Return evidence or the blocking issue. Dispute an incorrect finding with evidence.\nContract and accepted requirements: " +
-          this.context() +
+          handoff.scope +
           "\nAssignment: " +
           task,
         workSchema,
         true,
         bundle,
+        false,
+        observe,
       );
       output = p;
       this.context();
@@ -459,16 +475,12 @@ export class Workflow {
     } else {
       const scope =
         "Compare the actual checkout, including staged, unstaged and untracked work, to Git base " +
-        s.base +
+        handoff.base +
         ". Ignore orchestration artifacts under " +
         this.dir +
         ". Read only the accepted inputs and relevant code, never prior agent conversations.\nAccepted inputs: " +
-        this.context();
-      const previous =
-        stage === "regression"
-          ? "\nRevalidate these findings and the affected behavior: " +
-            JSON.stringify({ findings: s.review, repair: s.repair })
-          : "";
+        handoff.scope;
+      const previous = handoff.previous;
       const assignment =
         stage === "verify"
           ? "Independently verify the implementation against the spec, tests and work evidence.\n" +
@@ -484,8 +496,14 @@ export class Workflow {
         scope +
         previous +
         "\nReturn pass only when applicable checks have evidence. Unavailable material coverage is blocked. Supply requirement, expected, actual and evidence for every finding. Use gaps only for unresolved coverage.";
-      const p = reviewing
-        ? await this.providers.codex(pin, this.root, prompt, reviewSchema)
+      let p = reviewing
+        ? await this.providers.codex(
+            pin,
+            this.root,
+            prompt,
+            reviewSchema,
+            observe,
+          )
         : await this.providers.claude(
             pin,
             this.root,
@@ -493,7 +511,46 @@ export class Workflow {
             reviewSchema,
             false,
             bundle,
+            true,
+            observe,
           );
+      if (stage === "branch-breaker" && s.plan?.qaFocus?.length) {
+        validateReview(p);
+        const parts: [string, Review][] = [["functional", p]];
+        for (const focus of new Set(s.plan.qaFocus)) {
+          const specialist = await this.providers.codex(
+            pin,
+            this.root,
+            prompt +
+              "\nIndependent specialist assignment: " +
+              focus +
+              ". Review only this risk and its applicable evidence.",
+            reviewSchema,
+            auditAttempt(this.dir, stage + " / " + focus, pin),
+          );
+          validateReview(specialist);
+          parts.push([focus, specialist]);
+        }
+        const gaps = parts.flatMap(([name, r]) =>
+          r.gaps.map((v) => name + ": " + v),
+        );
+        const findings = parts.flatMap(([name, r]) =>
+          r.findings.map((f) => ({ ...f, id: name + "/" + f.id })),
+        );
+        p = {
+          status: gaps.length
+            ? "blocked"
+            : findings.length
+              ? "findings"
+              : "pass",
+          findings,
+          gaps,
+          evidence: parts.flatMap(([name, r]) =>
+            r.evidence.map((v) => name + ": " + v),
+          ),
+          summary: parts.map(([name, r]) => name + ": " + r.summary).join("\n"),
+        };
+      }
       if (reviewing) this.checkRevision();
       validateReview(p);
       output = p;
@@ -532,24 +589,42 @@ export class Workflow {
       phase === "development" ? stages.slice(0, 4) : stages.slice(4);
     const route = () =>
       allowed.includes(this.state.next) ? (this.state.next as Stage) : END;
-    const data = Annotation.Root({ count: Annotation<number>() });
-    const graph = new StateGraph(data);
+    type Handoff = { scope: string; base: string; previous: string };
+    const data = Annotation.Root({ handoff: Annotation<Handoff>() });
+    const graph = new StateGraph(data).addNode("prepare-context", () => {
+      const stage = this.state.next;
+      const previous =
+        stage === "regression"
+          ? "\nRevalidate these findings and the affected behavior: " +
+            JSON.stringify({
+              findings: this.state.review,
+              repair: this.state.repair,
+            })
+          : "";
+      return {
+        handoff: {
+          scope:
+            stage === "plan" || !allowed.includes(stage) ? "" : this.context(),
+          base: this.state.base,
+          previous,
+        },
+      };
+    });
     const nodes = graph.addNode(
       stages.map(
-        (
+        (name): [Stage, (input: { handoff: Handoff }) => Promise<{}>] => [
           name,
-        ): [Stage, (v: { count: number }) => Promise<{ count: number }>] => [
-          name,
-          async (v: { count: number }) => {
-            await this.advance(name);
-            return { count: v.count + 1 };
+          async ({ handoff }) => {
+            await this.advance(name, handoff);
+            return {};
           },
         ],
       ),
     );
-    nodes.addConditionalEdges(START, route);
-    for (const stage of stages) nodes.addConditionalEdges(stage, route);
-    await nodes.compile().invoke({ count: 0 }, { recursionLimit: 10000 });
+    nodes.addEdge(START, "prepare-context");
+    nodes.addConditionalEdges("prepare-context", route);
+    for (const stage of stages) nodes.addEdge(stage, "prepare-context");
+    await nodes.compile().invoke({}, { recursionLimit: 20000 });
     return this.state.next;
   }
 }

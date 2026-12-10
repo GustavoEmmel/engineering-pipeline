@@ -47,7 +47,7 @@ Fable writes the requirements, acceptance criteria, design, implementation contr
 /quality-gate customer-search I checked and approve the UI. An empty search should show all records.
 ```
 
-LangGraph sends the accepted scope and current code to Astra. Confirmed findings go to Opus with the original implementation contract. A fresh Astra session checks each repair. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
+LangGraph’s context-preparation node reads the accepted artifacts and passes a stage-specific handoff to the next worker. Astra receives the accepted scope and a read-only view of the checkout. When Fable’s plan identifies material UX, accessibility, data integrity, performance or resilience risks, Branch Breaker starts separate pinned Astra sessions for those reviews. Confirmed findings go to Opus with the original implementation contract. A fresh Astra session checks each repair. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
 
 ### CLI equivalents
 
@@ -68,6 +68,16 @@ Use `--note` during development for clarification. For a quality review, attach 
 Feature files live under `.specs/features/<id>/`. The folder includes `implementation-contract.md`, `acceptance-criteria.md`, `proofs.md`, `human-approval.json` and numbered reports under `quality-gate/`. Reports record the exact model ID, effort and upstream skill revision. The Judge operates locally on the checkout before publication. Security review covers defensive source checks. Each Codex reviewer gets a disposable writable workspace for tests, with the project available for reading. Material checks that its local environment cannot run must be recorded as gaps.
 
 Checkpoints live in the checkout's Git administrative directory under `engineering-pipeline/`. Resume a provider interruption by invoking the same phase and feature ID. Completed stages are skipped. A partially executed development task inspects the existing files before continuing. A change to the reviewed code, accepted spec or criteria requires renewed UI approval and a fresh quality pass. Git-ignored files and files outside the checkout are outside the approval fingerprint. Preserve the original implementation contract for the lifetime of the feature. Use a new feature for a replacement contract. Nothing in the pipeline pushes, posts reviews or merges automatically.
+
+## Verify models used in a feature
+
+Run this in the feature's checkout:
+
+```sh
+~/.local/bin/engineering-pipeline models customer-search
+```
+
+Each row shows a stage, the requested and provider-reported model, effort, session ID and outcome. The underlying JSON files are in `.specs/features/<id>/quality-gate/models/`. They record provider observations separately from the requested configuration. For Claude, a verified row requires the configured ID in the returned per-model usage breakdown. The raw record includes its token counts. Claude’s CLI does not echo an authoritative effective effort, so the table labels that value as requested. Codex reports both the selected model and reasoning effort in the thread handshake. Its record also includes the completed turn ID. Failed, interrupted and rerouted attempts remain visible. These are local diagnostic records rather than cryptographically signed attestations.
 
 ## Change a model
 

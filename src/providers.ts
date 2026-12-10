@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { tool, type Pin } from "./config.js";
 
+import type { Observer } from "./audit.js";
+
 export const profileDir = join(
   homedir(),
   ".config/engineering-pipeline/claude",
@@ -39,6 +41,8 @@ export async function claudeRun<T extends z.ZodType>(
   schema: T,
   write: boolean,
   skill?: string,
+  verify = false,
+  observe?: Observer,
 ): Promise<z.output<T>> {
   const settings = {
     availableModels: [pin.model],
@@ -50,11 +54,16 @@ export async function claudeRun<T extends z.ZodType>(
       enabled: true,
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
+      filesystem: {
+        denyWrite: [...(skill ? [skill] : []), ...(verify ? [cwd] : [])],
+      },
     },
   };
   const tools = write
     ? "Read,Glob,Grep,Edit,Write,Bash,StructuredOutput"
-    : "Read,Glob,Grep,StructuredOutput";
+    : verify
+      ? "Read,Glob,Grep,Bash,StructuredOutput"
+      : "Read,Glob,Grep,StructuredOutput";
   const args = [
     "-p",
     "--safe-mode",
@@ -72,9 +81,12 @@ export async function claudeRun<T extends z.ZodType>(
     tools,
     "--permission-mode",
     write ? "acceptEdits" : "dontAsk",
+    "--permission-prompts",
+    "none",
     "--no-session-persistence",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
     "--json-schema",
     JSON.stringify(z.toJSONSchema(schema, { target: "draft-7" })),
     "--append-system-prompt",
@@ -95,10 +107,40 @@ export async function claudeRun<T extends z.ZodType>(
   const cleanup = () => child.kill();
   process.once("exit", cleanup);
   try {
-    let stdout = "",
+    let result: any,
+      streamError: Error | undefined,
       stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (data) => {
-      stdout += data;
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      try {
+        const event = JSON.parse(line);
+        if (event.type === "system" && event.subtype === "init")
+          observe?.({
+            status: "selected",
+            model: event.model,
+            sessionId: event.session_id,
+          });
+        if (event.type === "result") result = event;
+        if (
+          event.type === "system" &&
+          event.subtype === "init" &&
+          event.model !== pin.model
+        )
+          throw Error(
+            "Claude initialized with a different model: " + event.model,
+          );
+        if (event.type === "assistant" && !event.isApiErrorMessage) {
+          if (event.message.model !== pin.model)
+            throw Error(
+              "Claude reported an unexpected model: " + event.message.model,
+            );
+          for (const part of event.message.content ?? []) {
+            if (part.type === "tool_use") console.error("  " + part.name);
+          }
+        }
+      } catch (e) {
+        streamError = e as Error;
+        child.kill();
+      }
     });
     child.stderr.setEncoding("utf8").on("data", (data) => {
       stderr = (stderr + data).slice(-2000);
@@ -110,9 +152,8 @@ export async function claudeRun<T extends z.ZodType>(
     });
     child.stdin.end(prompt);
     const code = await done;
-    if (!stdout.trim())
-      throw Error(stderr.trim() || "Claude returned no result");
-    const result = JSON.parse(stdout);
+    if (streamError) throw streamError;
+    if (!result) throw Error(stderr.trim() || "Claude returned no result");
     if (code !== 0 || result.is_error || result.subtype !== "success") {
       throw Error(
         String(result.result || result.errors || stderr || result.subtype),
@@ -127,7 +168,18 @@ export async function claudeRun<T extends z.ZodType>(
           JSON.stringify(used),
       );
     }
-    return schema.parse(result.structured_output);
+    const value = schema.parse(result.structured_output);
+    observe?.({
+      status: "verified",
+      model: used[0],
+      sessionId: result.session_id,
+      reportedModels: used,
+      usage: result.modelUsage,
+    });
+    return value;
+  } catch (e) {
+    observe?.({ status: "failed", error: (e as Error).message });
+    throw e;
   } finally {
     process.removeListener("exit", cleanup);
   }
@@ -139,6 +191,7 @@ export async function codexRun<T extends z.ZodType>(
   project: string,
   prompt: string,
   schema: T,
+  observe?: Observer,
 ): Promise<z.output<T>> {
   const scratch = mkdtempSync(join(tmpdir(), "engineering-review-"));
   const args = [
@@ -213,6 +266,12 @@ export async function codexRun<T extends z.ZodType>(
         else p?.resolve(msg.result);
         pending.delete(msg.id);
       } else if (msg.method === "model/rerouted") {
+        observe?.({
+          status: "rerouted",
+          model: msg.params.toModel,
+          sessionId: msg.params.threadId,
+          turnId: msg.params.turnId,
+        });
         fail(Error("Codex reported a model reroute. Review stopped."));
       } else if (
         msg.method === "item/completed" &&
@@ -276,6 +335,12 @@ export async function codexRun<T extends z.ZodType>(
         "sandbox_workspace_write.network_access": false,
       },
     });
+    observe?.({
+      status: "selected",
+      model: thread.model,
+      effort: thread.reasoningEffort,
+      sessionId: thread.thread.id,
+    });
     if (
       thread.model !== pin.model ||
       thread.modelProvider !== "openai" ||
@@ -285,7 +350,7 @@ export async function codexRun<T extends z.ZodType>(
         "Codex did not confirm the requested model, provider and effort.",
       );
     }
-    await rpc("turn/start", {
+    const started = await rpc("turn/start", {
       threadId: thread.thread.id,
       model: pin.model,
       effort: pin.effort,
@@ -299,7 +364,18 @@ export async function codexRun<T extends z.ZodType>(
       outputSchema: z.toJSONSchema(schema, { target: "draft-7" }),
     });
     await finished;
-    return schema.parse(JSON.parse(answer));
+    const value = schema.parse(JSON.parse(answer));
+    observe?.({
+      status: "verified",
+      model: thread.model,
+      effort: thread.reasoningEffort,
+      sessionId: thread.thread.id,
+      turnId: started.turn?.id,
+    });
+    return value;
+  } catch (e) {
+    observe?.({ status: "failed", error: (e as Error).message });
+    throw e;
   } finally {
     process.removeListener("exit", cleanup);
     child.kill();

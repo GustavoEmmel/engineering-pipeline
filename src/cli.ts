@@ -20,6 +20,7 @@ import {
   tool,
 } from "./config.js";
 import { claudeEnv, claudeRun, codexRun, profileDir } from "./providers.js";
+import { modelHistory } from "./audit.js";
 import { Workflow, git } from "./workflow.js";
 
 const usage = `engineering-pipeline doctor [--live]
@@ -28,9 +29,11 @@ engineering-pipeline start-development FEATURE "request" [--base REF]
 engineering-pipeline start-development FEATURE [--note "clarification"]
 engineering-pipeline quality-gate FEATURE [--approve-ui] [--note "accepted changes"]
 engineering-pipeline quality-gate FEATURE --approve-final
+engineering-pipeline models FEATURE
 engineering-pipeline status FEATURE`;
 function show(flow: Workflow) {
   const s = flow.state;
+  if (s.next === "await-final" || s.next === "approved") flow.checkRevision();
   console.log(s.next + " · " + flow.id);
   if (s.message) console.log(s.message);
   console.log("Artifacts: " + flow.dir);
@@ -131,7 +134,10 @@ async function main() {
     }
     return;
   }
-  if (!id || !["start-development", "quality-gate", "status"].includes(cmd))
+  if (
+    !id ||
+    !["start-development", "quality-gate", "status", "models"].includes(cmd)
+  )
     throw Error(usage);
   if (
     (values["approve-ui"] && values["approve-final"]) ||
@@ -143,6 +149,15 @@ async function main() {
     throw Error(usage);
   const root = realpathSync(git(process.cwd(), "rev-parse", "--show-toplevel"));
   const flow = new Workflow(root, id, rest.join(" ") || undefined, values.base);
+  if (cmd === "models") {
+    const rows = modelHistory(flow.dir);
+    if (rows.length) console.table(rows);
+    else console.log("No provider audit records for this feature yet.");
+    console.log(
+      "Provider evidence: " + join(flow.dir, "quality-gate", "models"),
+    );
+    return;
+  }
   if (cmd === "start-development") {
     if (values.note) flow.clarify(values.note);
     await flow.run("development");

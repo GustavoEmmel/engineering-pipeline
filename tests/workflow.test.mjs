@@ -21,6 +21,7 @@ const plan = {
   acceptance: "A1",
   contract: "Original contract",
   tasks: ["First", "Second"],
+  qaFocus: [],
 };
 const done = {
   status: "done",
@@ -96,20 +97,20 @@ test("both phases preserve pins, reuse the original contract and require two dis
   );
   assert.equal(await resumed.run("quality"), "await-final");
   assert.equal(resumed.state.fixes, 1);
+  const expectedRoles = [
+    "architect",
+    "developer",
+    "developer",
+    "architect",
+    "reviewer",
+    "developer",
+    "reviewer",
+    "reviewer",
+  ];
   assert.deepEqual(
-    calls.map((x) => x.pin.model),
-    [
-      "claude-fable-5-2",
-      "claude-opus-5-5",
-      "claude-opus-5-5",
-      "claude-fable-5-2",
-      "gpt-6.2-astra",
-      "claude-opus-5-5",
-      "gpt-6.2-astra",
-      "gpt-6.2-astra",
-    ],
+    calls.map((c) => c.pin),
+    expectedRoles.map((role) => flow.settings.models[role]),
   );
-  assert.ok(calls.every((x) => x.pin.effort === "xhigh"));
   assert.ok(
     calls[5].prompt.includes("Original contract") &&
       calls[5].prompt.includes("QA1"),
@@ -165,4 +166,20 @@ test("rejects changed implementation contract and unsupported verdicts", async (
   const contract = join(flow.dir, "implementation-contract.md");
   writeFileSync(contract, readFileSync(contract, "utf8") + "changed");
   assert.throws(() => flow.approveUI(), /implementation contract changed/);
+});
+
+test("specialist QA receives approved scope in a fresh pinned session", async (t) => {
+  const { flow, calls } = fixture(t, [pass, findings, pass, pass]);
+  await flow.run("development");
+  flow.state.plan.qaFocus = ["data integrity", "data integrity"];
+  flow.approveUI("Archived rows are included");
+  assert.equal(await flow.run("quality"), "await-final");
+  const specialist = calls.filter((c) =>
+    c.prompt.includes("Independent specialist assignment:"),
+  );
+  assert.equal(specialist.length, 1);
+  assert.deepEqual(specialist[0].pin, flow.settings.models.reviewer);
+  assert.ok(specialist[0].prompt.includes("Archived rows are included"));
+  assert.ok(calls.find((c) => c.prompt.includes("data integrity/QA1")));
+  assert.ok(!calls.at(-1).prompt.includes("QA1"));
 });
