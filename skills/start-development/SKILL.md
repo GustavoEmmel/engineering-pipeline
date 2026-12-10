@@ -3,13 +3,34 @@ name: start-development
 description: Start or resume a feature in the pinned TLC development pipeline. Use when the user invokes /start-development.
 argument-hint: "<feature-id> <feature request>"
 disable-model-invocation: true
+hooks:
+  PreToolUse:
+    - matcher: Bash
+      hooks:
+        - type: command
+          command: '"$HOME/.local/bin/engineering-pipeline" claude-hook'
+  PostToolUse:
+    - matcher: Bash
+      hooks:
+        - type: command
+          command: '"$HOME/.local/bin/engineering-pipeline" claude-hook'
+  Stop:
+    - hooks:
+        - type: command
+          command: '"$HOME/.local/bin/engineering-pipeline" claude-hook'
 ---
 
 Run the installed engineering pipeline from the target Git checkout using Bash. The current chat collects the request and displays results. The launcher creates the architect and implementation sessions with their configured models.
 
 Derive a short lowercase, hyphenated feature ID from the request when none was supplied. Shell-quote the ID, request and any option values as literal arguments. Invoke `"$HOME/.local/bin/engineering-pipeline" start-development FEATURE "request"`. A user-supplied base branch can be passed with `--base REF`. To resume, pass only the feature ID. To answer a prior planning question, add `--note "answer"`.
 
-Wait for the process to exit. For a backgrounded Bash task, poll its output. Surface the actual blocker or the verification result and artifact directory. At await-ui, hand product and UI validation back to the user. All planning, code changes and verification belong to the launcher.
+Start the launcher once with Bash (`run_in_background: true`) and a description that names the feature. Immediately call `"$HOME/.local/bin/engineering-pipeline" claude-progress ${CLAUDE_SESSION_ID}` in a separate foreground Bash call. Claude Code displays each new batch of worker updates in this chat. Repeat that exact short call while it reports `Pipeline progress · running`. When it reports `Pipeline progress · ended`, read the final checkpoint and respond to it. If the hooks are disabled and the watcher has no attached task, read the Bash task's output file between short waits until it exits. A foreground launcher returns its result directly.
+
+At `await-plan`, read and summarize the requirements, acceptance criteria, design and implementation contract, link the files, and ask the user to approve the plan or request changes. Only a reply explicitly approving that plan authorizes `start-development FEATURE --approve-plan`. The next checkpoint is `await-tasks`. Read `tasks.md`, show the numbered tasks, and ask for a separate approval. Only a subsequent reply explicitly approving that task list authorizes `start-development FEATURE --approve-tasks`. Use `--note "requested changes"` to produce a revised draft for fresh approval. A request to start, resume, or implement a feature is never approval of a plan or task list the user has yet to review.
+
+At `await-dev-fixes`, show the verification findings and their IDs, evidence, and impact. Ask which findings to address. After approval, invoke `start-development FEATURE --approve-fixes --finding ID`, repeating `--finding` for each approved ID. Use `--approve-fixes` alone only when the user expressly approves every finding. Treat new or remaining findings as a fresh approval checkpoint.
+
+Surface the actual blocker or the verification result and artifact directory. At `await-ui`, hand product and UI validation back to the user. All planning, code changes and verification belong to the launcher.
 
 If asked which models ran, execute `"$HOME/.local/bin/engineering-pipeline" models FEATURE` and report the provider observations for that feature.
 

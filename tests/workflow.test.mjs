@@ -49,7 +49,7 @@ const findings = {
     },
   ],
 };
-function fixture(t, reviews = [], worker = () => done) {
+function fixture(t, reviews = [], worker = () => done, verification = pass) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pipeline-flow-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
@@ -71,7 +71,7 @@ function fixture(t, reviews = [], worker = () => done) {
       calls.push({ pin, prompt });
       if (write) return schema.parse(worker(prompt));
       return schema.parse(
-        prompt.includes("ordered, independently") ? plan : pass,
+        prompt.includes("ordered, independently") ? plan : verification,
       );
     },
     async codex(pin, cwd, prompt, schema) {
@@ -82,8 +82,39 @@ function fixture(t, reviews = [], worker = () => done) {
   const flow = new Workflow(root, "feature", "a feature", undefined, providers);
   return { flow, root, calls, providers };
 }
-test("both phases preserve pins, reuse the original contract and require two distinct approvals", async (t) => {
+
+async function approveDevelopment(flow) {
+  assert.equal(await flow.run("development"), "await-plan");
+  flow.approvePlan();
+  assert.equal(await flow.run("development"), "await-tasks");
+  flow.approveTasks();
+}
+
+test("implementation waits for separate approvals of the current plan and task list", async (t) => {
+  const { flow, root, calls, providers } = fixture(t);
+  assert.equal(await flow.run("development"), "await-plan");
+  assert.equal(calls.length, 1);
+  assert.throws(() => flow.approveTasks(), /plan/);
+  const resumed = new Workflow(root, "feature", undefined, undefined, providers);
+  resumed.approvePlan();
+  assert.equal(await resumed.run("development"), "await-tasks");
+  assert.equal(calls.length, 1);
+  const taskFile = join(flow.dir, "tasks.md");
+  writeFileSync(taskFile, "1. Unapproved work\n");
+  assert.throws(() => resumed.approveTasks(), /changed/);
+  resumed.clarify("Revise the draft before implementation");
+  assert.equal(await resumed.run("development"), "await-plan");
+  assert.equal(calls.length, 2);
+  assert.throws(() => resumed.approveTasks(), /plan/);
+  resumed.approvePlan();
+  resumed.approveTasks();
+  assert.equal(await resumed.run("development"), "await-ui");
+  assert.equal(calls.length, 5);
+});
+
+test("both phases preserve pins, reuse the original contract and wait for fix approval", async (t) => {
   const { flow, root, calls, providers } = fixture(t, [findings, pass, pass]);
+  await approveDevelopment(flow);
   assert.equal(await flow.run("development"), "await-ui");
   assert.equal(await flow.run("quality"), "await-ui");
   assert.throws(() => flow.approveFinal(), /pass first/);
@@ -95,6 +126,10 @@ test("both phases preserve pins, reuse the original contract and require two dis
     undefined,
     providers,
   );
+  assert.equal(await resumed.run("quality"), "await-fixes");
+  assert.equal(await resumed.run("quality"), "await-fixes");
+  assert.equal(calls.length, 5);
+  resumed.approveFixes("quality", ["QA1"]);
   assert.equal(await resumed.run("quality"), "await-final");
   assert.equal(resumed.state.fixes, 1);
   const expectedRoles = [
@@ -124,6 +159,7 @@ test("both phases preserve pins, reuse the original contract and require two dis
 });
 test("dirty revisions invalidate approval, including an unstaged change to an untracked file", async (t) => {
   const { flow, root } = fixture(t);
+  await approveDevelopment(flow);
   await flow.run("development");
   const file = join(root, "new.txt");
   writeFileSync(file, "one");
@@ -144,6 +180,7 @@ test("interrupted providers leave a resumable checkpoint", async (t) => {
     }
     return done;
   });
+  await approveDevelopment(flow);
   await assert.rejects(flow.run("development"), /provider quota/);
   const next = new Workflow(root, "feature", undefined, undefined, providers);
   assert.equal(next.state.next, "implement");
@@ -152,14 +189,20 @@ test("interrupted providers leave a resumable checkpoint", async (t) => {
 });
 test("repair budget and unresolved coverage cannot pass the gate", async (t) => {
   const { flow } = fixture(t, [findings, findings, findings, findings]);
+  await approveDevelopment(flow);
   await flow.run("development");
   flow.approveUI();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal(await flow.run("quality"), "await-fixes");
+    flow.approveFixes("quality");
+  }
   assert.equal(await flow.run("quality"), "needs-human");
   assert.equal(flow.state.fixes, 3);
   assert.throws(() => flow.approveFinal(), /pass first/);
 });
 test("rejects changed implementation contract and unsupported verdicts", async (t) => {
   const { flow } = fixture(t, [{ ...pass, evidence: [] }]);
+  await approveDevelopment(flow);
   await flow.run("development");
   flow.approveUI();
   await assert.rejects(flow.run("quality"), /missing evidence/);
@@ -170,9 +213,12 @@ test("rejects changed implementation contract and unsupported verdicts", async (
 
 test("specialist QA receives approved scope in a fresh pinned session", async (t) => {
   const { flow, calls } = fixture(t, [pass, findings, pass, pass]);
+  await approveDevelopment(flow);
   await flow.run("development");
   flow.state.plan.qaFocus = ["data integrity", "data integrity"];
   flow.approveUI("Archived rows are included");
+  assert.equal(await flow.run("quality"), "await-fixes");
+  flow.approveFixes("quality", ["data integrity/QA1"]);
   assert.equal(await flow.run("quality"), "await-final");
   const specialist = calls.filter((c) =>
     c.prompt.includes("Independent specialist assignment:"),
@@ -182,4 +228,82 @@ test("specialist QA receives approved scope in a fresh pinned session", async (t
   assert.ok(specialist[0].prompt.includes("Archived rows are included"));
   assert.ok(calls.find((c) => c.prompt.includes("data integrity/QA1")));
   assert.ok(!calls.at(-1).prompt.includes("QA1"));
+});
+
+test("repair approval selects findings and expires when the reviewed checkout changes", async (t) => {
+  const second = { ...findings.findings[0], id: "QA2", evidence: "separate finding" };
+  const both = { ...findings, findings: [...findings.findings, second] };
+  const { flow, root, calls } = fixture(t, [both, both, both]);
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  assert.equal(await flow.run("quality"), "await-fixes");
+  assert.throws(() => flow.approveFixes("development"), /waiting/);
+  assert.throws(() => flow.approveFixes("quality", ["UNKNOWN"]), /UNKNOWN/);
+  writeFileSync(join(root, "changed.txt"), "unreviewed work");
+  assert.throws(() => flow.approveFixes("quality", ["QA1"]), /changed/);
+  flow.approveUI();
+  assert.equal(await flow.run("quality"), "await-fixes");
+  flow.approveFixes("quality", ["QA1"]);
+  assert.equal(await flow.run("quality"), "await-fixes");
+  assert.match(calls.at(-2).prompt, /QA1/);
+  assert.doesNotMatch(calls.at(-2).prompt, /QA2/);
+  assert.match(calls.at(-1).prompt, /QA2/);
+  assert.equal(flow.state.fixes, 1);
+});
+
+test("a blocked partial repair with edits is independently reviewed before the next approval", async (t) => {
+  const second = { ...findings.findings[0], id: "QA2", evidence: "separate finding" };
+  const initial = { ...findings, findings: [...findings.findings, second] };
+  const remaining = { ...findings, findings: [second] };
+  const { flow, root, calls } = fixture(t, [initial, remaining], (prompt) => {
+    if (!prompt.includes("QA1")) return done;
+    writeFileSync(join(root, "approved-repair.txt"), "QA1 repaired");
+    return {
+      status: "blocked",
+      summary: "The approved issue is fixed. The unapproved case still fails the suite.",
+      evidence: ["QA1 passed its targeted check"],
+    };
+  });
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  assert.equal(await flow.run("quality"), "await-fixes");
+  flow.approveFixes("quality", ["QA1"]);
+  assert.equal(await flow.run("quality"), "await-fixes");
+  assert.equal(flow.state.repair.status, "blocked");
+  assert.equal(flow.state.fixes, 1);
+  assert.deepEqual(flow.state.review.findings.map(({ id }) => id), ["QA2"]);
+  assert.match(calls.at(-1).prompt, /QA1/);
+  assert.match(calls.at(-1).prompt, /QA2/);
+});
+
+test("development verification cannot auto-dispatch a repair", async (t) => {
+  const { flow, calls } = fixture(t, [], () => done, findings);
+  await approveDevelopment(flow);
+  assert.equal(await flow.run("development"), "await-dev-fixes");
+  assert.equal(calls.length, 4);
+  flow.approveFixes("development");
+  assert.equal(await flow.run("development"), "await-dev-fixes");
+  assert.equal(calls.length, 6);
+});
+
+test("checkpoints created before approval gates pause before any remaining writes", async (t) => {
+  const { flow, root, calls, providers } = fixture(t, [findings]);
+  await flow.run("development");
+  flow.state.next = "implement";
+  flow.save();
+  const resumed = new Workflow(root, "feature", undefined, undefined, providers);
+  assert.equal(await resumed.run("development"), "await-plan");
+  assert.equal(calls.length, 1);
+  resumed.approvePlan();
+  resumed.approveTasks();
+  assert.equal(await resumed.run("development"), "await-ui");
+  resumed.approveUI();
+  assert.equal(await resumed.run("quality"), "await-fixes");
+  resumed.state.next = "fix";
+  delete resumed.state.fixProposal;
+  resumed.save();
+  assert.equal(await resumed.run("quality"), "await-fixes");
+  assert.equal(calls.length, 5);
 });

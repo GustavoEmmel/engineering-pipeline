@@ -173,3 +173,89 @@ test("the saved Claude audit distinguishes reported usage from requested effort"
   );
   assert.ok(markdown.includes("[provider-session](quality-gate/models/"));
 });
+
+test("Claude streams visible text before the worker can finish", async (t) => {
+  const { providers, root, set } = await fixture(t);
+  const pin = { model: "claude-fable-5-2", effort: "xhigh" };
+  const seen = join(root, "progress-seen");
+  const updates = [];
+  t.mock.method(console, "log", (line) => {
+    updates.push(line);
+    if (line.includes("Checking acceptance criteria")) writeFileSync(seen, "");
+  });
+  set("claude", `
+    import { existsSync } from "node:fs";
+    const pin = ${JSON.stringify(pin)};
+    const send = event => console.log(JSON.stringify(event));
+    const stream = event => send({type: "stream_event", event});
+    send({type: "system", subtype: "init", model: pin.model, session_id: "claude-test"});
+    stream({type: "message_start", message: {id: "reply", model: pin.model}});
+    stream({type: "content_block_delta", index: 0, delta: {type: "thinking_delta", thinking: "private thought"}});
+    stream({type: "content_block_delta", index: 1, delta: {type: "text_delta", text: "Checking acceptance "}});
+    stream({type: "content_block_delta", index: 1, delta: {type: "text_delta", text: "criteria"}});
+    const timer = setInterval(() => {
+      if (!existsSync(${JSON.stringify(seen)})) return;
+      clearInterval(timer);
+      clearTimeout(deadline);
+      send({type: "assistant", message: {id: "reply", model: pin.model, content: [{type: "text", text: "Checking acceptance criteria"}]}});
+      send({type: "result", subtype: "success", modelUsage: {[pin.model]: {}}, structured_output: {ready: true}});
+    }, 20);
+    const deadline = setTimeout(() => {
+      console.error("Claude commentary was not delivered before completion");
+      process.exit(1);
+    }, 3500);
+  `);
+  const value = await providers.claudeRun(pin, root, "probe", z.object({ready: z.boolean()}), false);
+  assert.deepEqual(value, {ready: true});
+  assert.equal(updates.filter((line) => line.includes("Checking acceptance criteria")).length, 1);
+  assert.ok(updates.every((line) => !line.includes("private thought")));
+});
+
+test("Codex streams commentary before the review verdict is returned", async (t) => {
+  const { providers, root, set } = await fixture(t);
+  const pin = { model: "gpt-6.2-astra", effort: "xhigh" };
+  const seen = join(root, "progress-seen");
+  const updates = [];
+  t.mock.method(console, "log", (line) => {
+    updates.push(line);
+    if (line.includes("Reviewing the diff")) writeFileSync(seen, "");
+  });
+  set("codex", `
+    import { existsSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const pin = ${JSON.stringify(pin)};
+    const send = event => console.log(JSON.stringify(event));
+    const notify = (method, params) => send({method, params: {threadId: "review", turnId: "turn", ...params}});
+    const item = {id: "message", type: "agentMessage", phase: "commentary", text: ""};
+    createInterface({input: process.stdin}).on("line", line => {
+      const {id, method} = JSON.parse(line);
+      if (method === "initialize") send({id, result: {}});
+      if (method === "model/list") send({id, result: {data: [{model: pin.model, supportedReasoningEfforts: [{reasoningEffort: pin.effort}]}]}});
+      if (method === "thread/start") send({id, result: {model: pin.model, modelProvider: "openai", reasoningEffort: pin.effort, thread: {id: "review"}}});
+      if (method !== "turn/start") return;
+      send({id, result: {turn: {id: "turn"}}});
+      notify("item/started", {item});
+      notify("item/agentMessage/delta", {itemId: item.id, delta: "Reviewing the "});
+      notify("item/agentMessage/delta", {itemId: item.id, delta: "diff"});
+      const timer = setInterval(() => {
+        if (!existsSync(${JSON.stringify(seen)})) return;
+        clearInterval(timer);
+        clearTimeout(deadline);
+        notify("item/completed", {item: {...item, text: "Reviewing the diff"}});
+        const verdict = {...item, id: "verdict", phase: "final_answer"};
+        notify("item/started", {item: verdict});
+        notify("item/agentMessage/delta", {itemId: verdict.id, delta: '{"ready":true}'});
+        notify("item/completed", {item: {...verdict, text: '{"ready":true}'}});
+        notify("turn/completed", {turn: {id: "turn", status: "completed"}});
+      }, 20);
+      const deadline = setTimeout(() => {
+        console.error("Codex commentary was not delivered before completion");
+        process.exit(1);
+      }, 3500);
+    });
+  `);
+  const value = await providers.codexRun(pin, root, "probe", z.object({ready: z.boolean()}));
+  assert.deepEqual(value, {ready: true});
+  assert.equal(updates.filter((line) => line.includes("Reviewing the diff")).length, 1);
+  assert.ok(updates.every((line) => !line.includes('{"ready":true}')));
+});

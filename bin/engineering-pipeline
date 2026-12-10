@@ -6,6 +6,9 @@ while [ -L "$entry" ]; do
   case "$link" in /*) entry=$link ;; *) entry=$(dirname "$entry")/$link ;; esac
 done
 root=$(CDPATH= cd -P "$(dirname "$entry")/.." && pwd)
+case ${1:-} in
+  claude-hook|claude-progress) exec python3 "$root/scripts/claude_progress.py" "$@" ;;
+esac
 runtime="$root/.pipeline/node"
 [ -x "$runtime" ] || runtime=node
 export PATH="$(dirname "$(command -v "$runtime")"):$PATH"

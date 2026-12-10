@@ -5,6 +5,7 @@ import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { tool, type Pin } from "./config.js";
+import { workerProgress } from "./progress.js";
 
 import { claudeUsage, codexUsage, prices, type Usage } from "./usage.js";
 import type { Observer } from "./audit.js";
@@ -30,6 +31,7 @@ export function claudeEnv(): NodeJS.ProcessEnv {
 export const policy = [
   "You are one worker in a local engineering pipeline. The orchestrator owns all delegation, routing and checkpoints.",
   "Perform only the assigned stage. Use the repository guidance and named skill references relevant to this stage.",
+  "Send brief user-facing progress updates when starting substantive work or reaching a milestone. Return the final evidence in the requested structured format.",
   "Do not start another agent or model, call an AI CLI through a shell, post reviews, push, commit or merge.",
   "Use defensive source review for security, with mitigations and regression assertions. Do not develop exploits, attempt intrusion or reproduce vulnerabilities.",
   "Use local development fixtures for ordinary functional QA. Report missing evidence or required human decisions as blocked.",
@@ -87,6 +89,7 @@ export async function claudeRun<T extends z.ZodType>(
     "--no-session-persistence",
     "--output-format",
     "stream-json",
+    "--include-partial-messages",
     "--verbose",
     "--json-schema",
     JSON.stringify(z.toJSONSchema(schema, { target: "draft-7" })),
@@ -108,10 +111,13 @@ export async function claudeRun<T extends z.ZodType>(
   const child = spawn(tool("claude"), args, { cwd, env, stdio: "pipe" });
   const cleanup = () => child.kill();
   process.once("exit", cleanup);
+  const progress = workerProgress(pin.model);
   try {
     let result: any,
       streamError: Error | undefined,
       stderr = "";
+    let messageId: string | undefined;
+    let streamedMessageId: string | undefined;
     createInterface({ input: child.stdout }).on("line", (line) => {
       try {
         const event = JSON.parse(line);
@@ -130,13 +136,36 @@ export async function claudeRun<T extends z.ZodType>(
           throw Error(
             "Claude initialized with a different model: " + event.model,
           );
+        if (event.type === "stream_event") {
+          const partial = event.event;
+          if (partial.type === "message_start") {
+            if (partial.message.model !== pin.model)
+              throw Error(
+                "Claude reported an unexpected model: " + partial.message.model,
+              );
+            messageId = partial.message.id;
+          } else if (
+            partial.type === "content_block_delta" &&
+            partial.delta.type === "text_delta"
+          ) {
+            streamedMessageId = messageId;
+            progress.text(partial.delta.text);
+          } else if (partial.type === "content_block_stop") {
+            progress.flush();
+          }
+        }
         if (event.type === "assistant" && !event.isApiErrorMessage) {
           if (event.message.model !== pin.model)
             throw Error(
               "Claude reported an unexpected model: " + event.message.model,
             );
           for (const part of event.message.content ?? []) {
-            if (part.type === "tool_use") console.error("  " + part.name);
+            if (part.type === "tool_use") progress.activity("Using " + part.name);
+            if (
+              part.type === "text" &&
+              (!streamedMessageId || event.message.id !== streamedMessageId)
+            )
+              progress.activity(part.text);
           }
         }
       } catch (e) {
@@ -203,6 +232,7 @@ export async function claudeRun<T extends z.ZodType>(
     observe?.({ status: "failed", error: (e as Error).message });
     throw e;
   } finally {
+    progress.close();
     process.removeListener("exit", cleanup);
   }
 }
@@ -235,6 +265,8 @@ export async function codexRun<T extends z.ZodType>(
   const child = spawn(tool("codex"), args, { cwd: scratch, stdio: "pipe" });
   const cleanup = () => child.kill();
   process.once("exit", cleanup);
+  const progress = workerProgress(pin.model);
+  const publicMessages = new Map<string, boolean>();
   const pending = new Map<
     number,
     { resolve: (v: any) => void; reject: (e: Error) => void }
@@ -306,11 +338,33 @@ export async function codexRun<T extends z.ZodType>(
           turnId: msg.params.turnId,
         });
         fail(Error("Codex reported a model reroute. Review stopped."));
-      } else if (
-        msg.method === "item/completed" &&
-        msg.params.item.type === "agentMessage"
-      ) {
-        answer = msg.params.item.text;
+      } else if (msg.method === "item/started") {
+        const item = msg.params.item;
+        if (
+          item.type === "agentMessage" &&
+          (item.phase === "commentary" || item.phase === "partial_answer")
+        )
+          publicMessages.set(item.id, false);
+        if (item.type === "commandExecution")
+          progress.activity("Running a shell check");
+        if (item.type === "webSearch") progress.activity("Searching the web");
+      } else if (msg.method === "item/agentMessage/delta") {
+        const { itemId, delta } = msg.params;
+        if (publicMessages.has(itemId)) {
+          publicMessages.set(itemId, true);
+          progress.text(delta);
+        }
+      } else if (msg.method === "item/completed") {
+        const item = msg.params.item;
+        if (item.type === "agentMessage") {
+          if (item.phase === "commentary" || item.phase === "partial_answer") {
+            if (publicMessages.get(item.id)) progress.flush();
+            else progress.activity(item.text);
+          } else answer = item.text;
+          publicMessages.delete(item.id);
+        }
+        if (item.type === "commandExecution" && typeof item.exitCode === "number")
+          progress.activity("Shell check exited with code " + item.exitCode);
       } else if (msg.method === "turn/completed") {
         const turn = msg.params.turn;
         if (turn.status === "completed") resolveTurn();
@@ -410,6 +464,7 @@ export async function codexRun<T extends z.ZodType>(
     observe?.({ status: "failed", error: (e as Error).message });
     throw e;
   } finally {
+    progress.close();
     process.removeListener("exit", cleanup);
     child.kill();
     rmSync(scratch, { force: true, recursive: true });

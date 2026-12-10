@@ -20,8 +20,9 @@ import {
   type Skill,
   type Role,
 } from "./config.js";
-import { auditAttempt } from "./audit.js";
+import { auditAttempt, modelHistory } from "./audit.js";
 import { claudeRun, codexRun } from "./providers.js";
+import { progressLine } from "./progress.js";
 
 export const planSchema = z.strictObject({
   status: z.enum(["ready", "blocked"]),
@@ -72,7 +73,17 @@ const stages = [
   "the-judge",
 ] as const;
 type Stage = (typeof stages)[number];
-type Next = Stage | "await-ui" | "await-final" | "approved" | "needs-human";
+type Phase = "development" | "quality";
+type Next =
+  | Stage
+  | "await-plan"
+  | "await-tasks"
+  | "await-dev-fixes"
+  | "await-fixes"
+  | "await-ui"
+  | "await-final"
+  | "approved"
+  | "needs-human";
 type Lock = ReturnType<typeof skillLock>;
 export type Providers = { claude: typeof claudeRun; codex: typeof codexRun };
 const realProviders: Providers = { claude: claudeRun, codex: codexRun };
@@ -101,6 +112,8 @@ const documents = {
   acceptance: "acceptance-criteria.md",
   contract: "implementation-contract.md",
 } as const;
+const taskList = (tasks: string[]) =>
+  tasks.map((task, index) => `${index + 1}. ${task}`).join("\n") + "\n";
 
 export interface State {
   version: 1;
@@ -113,7 +126,11 @@ export interface State {
   fixes: number;
   skills: Lock;
   plan?: Plan;
+  planApproval?: string;
+  taskApproval?: string;
+  planLocked?: boolean;
   review?: Review;
+  fixProposal?: { revision: string; approvedIds?: string[] };
   repair?: z.infer<typeof workSchema>;
   proof: string[];
   notes: string;
@@ -289,6 +306,72 @@ export class Workflow {
       data,
     );
   }
+  planRevision() {
+    const plan = this.state.plan;
+    if (!plan) throw Error("No plan is ready for approval.");
+    const files = Object.entries(documents) as [keyof typeof documents, string][];
+    if (
+      files.some(([key, file]) => textFile(join(this.dir, file)) !== plan[key] + "\n") ||
+      textFile(join(this.dir, "tasks.md")) !== taskList(plan.tasks)
+    )
+      throw Error(
+        "The plan or task files changed. Restore the generated files or request a revised draft before implementation.",
+      );
+    return hash(JSON.stringify(plan));
+  }
+  approvePlan() {
+    const s = this.state;
+    if (s.next !== "await-plan")
+      throw Error("The workflow is not waiting for plan approval.");
+    s.planApproval = this.planRevision();
+    this.report("plan-approved", { at: new Date().toISOString(), revision: s.planApproval });
+    s.next = "await-tasks";
+    this.save();
+  }
+  approveTasks() {
+    const s = this.state;
+    if (s.next !== "await-tasks")
+      throw Error("Approve the plan before approving the task list.");
+    const revision = this.planRevision();
+    if (s.planApproval !== revision)
+      throw Error("The approved plan changed. Review the current plan first.");
+    s.taskApproval = revision;
+    this.report("tasks-approved", { at: new Date().toISOString(), revision });
+    s.next = "implement";
+    this.save();
+  }
+  proposeFixes(phase: Phase) {
+    this.state.fixProposal = { revision: this.snapshot() };
+    this.state.next = phase === "quality" ? "await-fixes" : "await-dev-fixes";
+  }
+  checkFixProposal() {
+    const proposal = this.state.fixProposal;
+    if (!proposal || proposal.revision !== this.snapshot())
+      throw Error("The reviewed files changed. Run a fresh review before approving or applying fixes.");
+    return proposal;
+  }
+  approveFixes(phase: Phase, selected: string[] = []) {
+    const s = this.state;
+    if (
+      s.next !== (phase === "quality" ? "await-fixes" : "await-dev-fixes") ||
+      s.review?.status !== "findings"
+    )
+      throw Error("This phase is not waiting for repair approval.");
+    const proposal = this.checkFixProposal();
+    const ids = s.review.findings.map((finding) => finding.id);
+    const approvedIds = selected.length ? [...new Set(selected)] : ids;
+    const unknown = approvedIds.filter((id) => !ids.includes(id));
+    if (unknown.length) throw Error("Unknown finding IDs: " + unknown.join(", "));
+    proposal.approvedIds = approvedIds;
+    this.report("fixes-approved", {
+      at: new Date().toISOString(),
+      phase,
+      revision: proposal.revision,
+      findings: approvedIds,
+    });
+    s.next = phase === "quality" ? "fix" : "dev-fix";
+    this.save();
+  }
   approveUI(notes?: string) {
     if (
       ![
@@ -297,6 +380,7 @@ export class Workflow {
         "approved",
         "needs-human",
         "branch-breaker",
+        "await-fixes",
         "fix",
         "regression",
         "the-judge",
@@ -318,6 +402,7 @@ export class Workflow {
       next: "branch-breaker",
       fixes: 0,
       review: undefined,
+      fixProposal: undefined,
       repair: undefined,
       message: "",
     });
@@ -342,15 +427,30 @@ export class Workflow {
       );
   }
   clarify(note: string) {
-    if (this.state.digest)
+    const s = this.state;
+    if (s.digest)
       throw Error("Use --approve-ui --note for a revised quality scope.");
-    this.state.notes += "\n" + note;
-    if (this.state.next === "needs-human" && this.state.waitingAt) {
-      this.state.next = this.state.waitingAt;
-      this.state.waitingAt = undefined;
-      this.state.message = "";
-      this.state.devFixes = 0;
+    if (s.next === "await-plan" || s.next === "await-tasks") {
+      if (s.planLocked)
+        throw Error("Implementation already started. Use a new feature to replace its plan.");
+      s.next = "plan";
+      s.planApproval = undefined;
+      s.taskApproval = undefined;
+    } else if (
+      s.next === "await-dev-fixes" ||
+      s.next === "dev-fix" ||
+      (s.next === "needs-human" && s.waitingAt === "dev-fix")
+    ) {
+      s.next = "verify";
+      s.review = undefined;
+      s.fixProposal = undefined;
+    } else if (s.next === "needs-human" && s.waitingAt) {
+      s.next = s.waitingAt;
+      s.devFixes = 0;
     }
+    s.notes += "\n" + note;
+    s.waitingAt = undefined;
+    s.message = "";
     this.save();
   }
   stop(stage: Stage, reason: string) {
@@ -390,8 +490,10 @@ export class Workflow {
       skillCommit: s.skills[skill].commit,
       at: new Date().toISOString(),
     };
-    console.error(stage + " · " + pin.model + " · " + pin.effort);
-    let output: unknown;
+    const label =
+      stage === "implement" ? `${stage} ${s.task + 1}/${s.plan!.tasks.length}` : stage;
+    console.log(`Starting ${label} · ${pin.model} · ${pin.effort}`);
+    let output: Plan | Review | z.infer<typeof workSchema>;
     if (reviewing || stage === "fix") this.checkRevision();
     const observe = auditAttempt(this.dir, stage, pin);
     if (stage === "plan") {
@@ -424,23 +526,37 @@ export class Workflow {
           throw Error("Incomplete implementation contract or task plan.");
         for (const [key, file] of Object.entries(documents))
           atomic(join(this.dir, file), p[key as keyof typeof documents] + "\n");
-        atomic(
-          join(this.dir, "tasks.md"),
-          p.tasks.map((v, i) => i + 1 + ". " + v).join("\n") + "\n",
-        );
+        atomic(join(this.dir, "tasks.md"), taskList(p.tasks));
         s.plan = p;
-        s.next = "implement";
+        s.next = "await-plan";
       }
     } else if (writing) {
-      const task =
-        stage === "implement"
-          ? s.plan!.tasks[s.task]
-          : JSON.stringify(s.review);
+      let task: string;
+      let partialRepair = false;
+      let repairBase: string | undefined;
+      if (stage === "implement") {
+        const revision = this.planRevision();
+        if (s.planApproval !== revision || s.taskApproval !== revision)
+          throw Error("Approve the plan and tasks before implementation.");
+        task = s.plan!.tasks[s.task];
+      } else {
+        const proposal = this.checkFixProposal();
+        const review = s.review!;
+        const findings = review.findings.filter(({ id }) =>
+          proposal.approvedIds?.includes(id),
+        );
+        if (!findings.length) throw Error("Approve the findings before applying fixes.");
+        partialRepair = findings.length < review.findings.length;
+        repairBase = proposal.revision;
+        task = JSON.stringify({ ...review, findings });
+        if (partialRepair)
+          task += "\nThis is a partial repair. The full feature can still have failures from findings outside this assignment. Leave them pending and report them separately. Return done when you have evidence that the approved repairs work, even if the full suite still fails only for known out-of-scope findings. Report blockers for approved work or unexpected failures. A separate review checks the full revision and all outstanding findings.";
+      }
       const p = await this.providers.claude(
         pin,
         this.root,
         skillPrompt +
-          "\nImplement this assigned batch or address the supplied findings. Inspect current code first in case a previous attempt was interrupted. Use the original implementation contract. Preserve unrelated edits, the spec, and tests. Execute applicable tests. Return evidence or the blocking issue. Dispute an incorrect finding with evidence.\nContract and accepted requirements: " +
+          "\nImplement only this assigned batch or the explicitly approved findings in the assignment. Inspect current code first in case a previous attempt was interrupted. Use the original implementation contract. Preserve unrelated edits, the spec, and tests. Execute applicable tests. Return evidence or the blocking issue. Dispute an incorrect finding with evidence.\nContract and accepted requirements: " +
           handoff.scope +
           "\nAssignment: " +
           task,
@@ -457,9 +573,13 @@ export class Workflow {
         (p.status !== "blocked" && !p.evidence.some((v) => v.trim()))
       )
         throw Error("Missing worker evidence.");
-      if (stage === "fix") s.digest = this.snapshot();
+      const repairedRevision = repairBase === undefined ? undefined : this.snapshot();
+      if (stage === "fix") s.digest = repairedRevision;
+      if (stage !== "implement") s.fixProposal = undefined;
+      // Let the independent reviewer assess the edits, including any still-pending findings.
+      const recheckPartial = partialRepair && repairedRevision !== repairBase;
       if (
-        p.status === "blocked" ||
+        (p.status === "blocked" && !recheckPartial) ||
         (p.status === "disputed" && stage === "implement")
       )
         this.stop(stage, p.summary);
@@ -524,6 +644,7 @@ export class Workflow {
         validateReview(p);
         const parts: [string, Review][] = [["functional", p]];
         for (const focus of new Set(s.plan.qaFocus)) {
+          console.log(`Starting ${stage} / ${focus} · ${pin.model} · ${pin.effort}`);
           const specialist = await this.providers.codex(
             pin,
             this.root,
@@ -571,7 +692,7 @@ export class Workflow {
             stage,
             "Unresolved findings need a human decision. " + p.summary,
           );
-        else s.next = reviewing ? "fix" : "dev-fix";
+        else this.proposeFixes(reviewing ? "quality" : "development");
       } else if (stage === "verify") s.next = "await-ui";
       else if (stage === "the-judge") {
         s.next = "await-final";
@@ -589,8 +710,22 @@ export class Workflow {
     }
     this.report(stage, { ...meta, output });
     this.save();
+    console.log(`${label} · ${output.status} · ${progressLine(output.summary)}`);
   }
-  async run(phase: "development" | "quality") {
+  async run(phase: Phase) {
+    const s = this.state;
+    if (phase === "development" && s.next === "implement" && !s.taskApproval) {
+      s.planLocked = s.task > 0 || modelHistory(this.dir).some(({ stage }) => stage === "implement");
+      s.next = s.planApproval ? "await-tasks" : "await-plan";
+      this.save();
+    } else if (phase === "quality" && s.next === "fix" && !s.fixProposal?.approvedIds) {
+      this.checkRevision();
+      this.proposeFixes(phase);
+      this.save();
+    } else if (phase === "development" && s.next === "dev-fix" && !s.fixProposal?.approvedIds) {
+      s.next = "verify";
+      this.save();
+    }
     const allowed: readonly string[] =
       phase === "development" ? stages.slice(0, 4) : stages.slice(4);
     const route = () =>
@@ -601,7 +736,7 @@ export class Workflow {
       const stage = this.state.next;
       const previous =
         stage === "regression"
-          ? "\nRevalidate these findings and the affected behavior: " +
+          ? "\nRevalidate every prior finding and the affected behavior, including findings that were not approved for repair. Report any still present: " +
             JSON.stringify({
               findings: this.state.review,
               repair: this.state.repair,
@@ -642,6 +777,7 @@ function validateReview(p: Review) {
         p.gaps.length ||
         !p.evidence.some((v) => v.trim()))) ||
     (p.status === "findings" && (!p.findings.length || p.gaps.length)) ||
+    new Set(p.findings.map((finding) => finding.id)).size !== p.findings.length ||
     p.findings.some((f) => Object.values(f).some((v) => !v.trim())) ||
     (p.status === "blocked" && !p.gaps.some((v) => v.trim()))
   )

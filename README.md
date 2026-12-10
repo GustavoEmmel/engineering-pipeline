@@ -41,13 +41,15 @@ Open a fresh local Claude Code session in the target Git checkout. Start with a 
 /start-development customer-search Search all customer records, including unloaded pages.
 ```
 
-Fable writes the requirements, acceptance criteria, design, implementation contract and ordered tasks. Opus implements each batch and records test evidence. Fable independently checks the result. If requirements need clarification, answer in Claude Code and resume the same feature. Once verification passes, validate the product and UI yourself.
+Fable drafts the requirements, acceptance criteria, design, implementation contract and ordered tasks. Claude Code presents the plan for your approval, followed by a separate approval of the task list. Give feedback in the same chat to request a revised draft. Opus begins implementation after both approvals. Fable independently checks the result and pauses for your decision if it proposes fixes. Once verification passes, validate the product and UI yourself.
 
 ```text
 /quality-gate customer-search I checked and approve the UI. An empty search should show all records.
 ```
 
-LangGraph’s context-preparation node reads the accepted artifacts and passes a stage-specific handoff to the next worker. Astra receives the accepted scope and a read-only view of the checkout. When Fable’s plan identifies material UX, accessibility, data integrity, performance or resilience risks, Branch Breaker starts separate pinned Astra sessions for those reviews. Confirmed findings go to Opus with the original implementation contract. A fresh Astra session checks each repair. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
+LangGraph’s context-preparation node reads the accepted artifacts and passes a stage-specific handoff to the next worker. Astra receives the accepted scope and a read-only view of the checkout. When Fable’s plan identifies material UX, accessibility, data integrity, performance or resilience risks, Branch Breaker starts separate pinned Astra sessions for those reviews. When a reviewer finds issues, Claude Code pauses and asks you to approve all findings or select their IDs. Opus receives only the approved findings and the original implementation contract. A fresh Astra session checks the repairs and any outstanding findings, even when the fixer reports a blocked result after editing a partial set. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
+
+Both slash commands use skill hooks to show new stage changes, worker commentary and tool activity in the active Claude Code chat while the workers run. The chat follows the current task until the pipeline stops for input or exits. Sessions with hooks disabled can still read the Bash task log. To watch the raw stream directly in the Claude Code terminal, prefix a CLI command below with `!` to run it in Claude Code's shell mode.
 
 ### CLI equivalents
 
@@ -56,12 +58,14 @@ pipeline="$HOME/.local/bin/engineering-pipeline"
 "$pipeline" start-development customer-search "Search all customer records" --base origin/main
 "$pipeline" status customer-search
 "$pipeline" start-development customer-search --note "Include archived records"
+"$pipeline" start-development customer-search --approve-plan
+"$pipeline" start-development customer-search --approve-tasks
 "$pipeline" quality-gate customer-search --approve-ui --note "Empty query shows all records"
-"$pipeline" quality-gate customer-search
+"$pipeline" quality-gate customer-search --approve-fixes --finding QA1
 "$pipeline" quality-gate customer-search --approve-final
 ```
 
-Use `--note` during development for clarification. For a quality review, attach accepted changes to explicit UI approval. Use `--approve-final` after reading the reports. The default comparison base is the merge base with the remote default branch, or the starting HEAD in a local-only repository. Supply `--base` when targeting another branch.
+Use `--note` during development for clarification or to revise a draft before implementation. During a repair checkpoint, repeat `--finding` for each approved ID, or use `--approve-fixes` by itself to approve the full set. The same repair flags work with `start-development` for findings from development verification. After a change to the reviewed checkout, run verification again with a development note or renew UI approval to restart the quality review. Use `--approve-final` after reading the reports. The default comparison base is the merge base with the remote default branch, or the starting HEAD in a local-only repository. Supply `--base` when targeting another branch.
 
 ### Reports and recovery
 
