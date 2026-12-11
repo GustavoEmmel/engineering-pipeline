@@ -20,6 +20,7 @@ ENDED = "Pipeline progress · ended"
 EXIT_LINE = re.compile(r"Pipeline exited with code \d+|\[exited with code -?\d+\]")
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 CHUNK_SIZE = 8192
+QUESTION_PREFIX = "Repair question · "
 
 
 LAUNCHERS = {
@@ -85,6 +86,29 @@ def save(path, state):
     staging.replace(path)
 
 
+def repair_question(lines):
+    # Only a successful CLI completion can hand a decision back to the chat.
+    lines = [line for line in lines if line.strip()]
+    if lines[-1:] == ["[exited with code 0]"]:
+        lines = lines[:-1]
+    if len(lines) >= 2 and lines[-1] == "Pipeline exited with code 0":
+        marker = lines[-2]
+        if marker.startswith(QUESTION_PREFIX) and marker.endswith("?"):
+            return marker[len(QUESTION_PREFIX):]
+    return None
+
+
+def ask_in_chat(question):
+    return ("Show the current findings and choices in this checkpoint reply. "
+            "Ask this question verbatim in the main chat, then wait for the user's selection: " + question)
+
+
+def asked_question(message, question):
+    # Claude may append the available IDs before the final question mark.
+    stem = re.escape(question[:-1])
+    return re.search(stem + r"(?:\s*[:,—–-][^.!?]*)?\s*\?", " ".join(message.split()), re.IGNORECASE)
+
+
 def task_log(raw_path, session):
     if not isinstance(raw_path, str):
         return None
@@ -98,7 +122,7 @@ def task_log(raw_path, session):
 def attach(session, log, *, from_launch=False):
     with session_file(session) as path:
         state = load(path)
-        if state and Path(state["log"]).resolve() == log.resolve():
+        if state and state.get("log") and Path(state["log"]).resolve() == log.resolve():
             return
         if state and not state.get("ended"):
             raise ValueError("A different pipeline task is still attached to this chat.")
@@ -159,6 +183,13 @@ def follow(session, raw_path=None):
                 ended = bool(exited or at_stopped_end)
                 state["offset"] += len(complete)
                 state["ended"] = ended
+                footer = [state.pop("question_line", ""), *lines]
+                if ended:
+                    question = repair_question(footer)
+                    if question:
+                        state["question"] = question
+                elif lines and lines[-1].startswith(QUESTION_PREFIX):
+                    state["question_line"] = lines[-1]
                 save(path, state)
                 if at_stopped_end and not exited:
                     lines.append("Claude Code's background task ended. Read the pipeline status before continuing.")
@@ -189,15 +220,15 @@ def hook(event, session):
                 return {}
             # Both slash commands can have their hooks active in one interactive session.
             tool_id = event.get("tool_use_id")
-            if tool_id:
-                with session_file(session) as path:
-                    state = load(path)
-                    if state is not None:
-                        recent = state.get("reported", [])
-                        if tool_id in recent:
-                            return {}
-                        state["reported"] = [*recent[-7:], tool_id]
-                        save(path, state)
+            with session_file(session) as path:
+                state = load(path) or {}
+                question = state.get("question")
+                if tool_id and state:
+                    recent = state.get("reported", [])
+                    if tool_id in recent:
+                        return {}
+                    state["reported"] = [*recent[-7:], tool_id]
+                    save(path, state)
             visible = "\n".join(line for line in output[:-1] if line.strip())
             guidance = instruction
             if output[-1] == ENDED:
@@ -206,6 +237,8 @@ def hook(event, session):
                             "At needs-human ask only for the specific missing evidence, clarification or decision. "
                             "Findings in a blocked report are informational. Offer a choice of repairs only at "
                             "await-fixes for quality or await-dev-fixes for development, using the current proposal.")
+                if question:
+                    guidance = ask_in_chat(question)
             elif visible:
                 guidance = ("Tell the user what the worker is doing in this chat before the next progress check. "
                             "Surface issues promptly and skip repeated heartbeats. " + instruction)
@@ -217,6 +250,14 @@ def hook(event, session):
                 result["systemMessage"] = "Engineering Pipeline\n" + visible
             return result
         task_id = response.get("backgroundTaskId")
+        if args[:1] == ["quality-gate"] and not task_id:
+            question = repair_question(response.get("stdout", "").splitlines())
+            if question:
+                with session_file(session) as path:
+                    state = load(path) or {"ended": True}
+                    state["question"] = question
+                    save(path, state)
+                return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": ask_in_chat(question)}}
         log = task_log(response.get("backgroundOutputPath"), session)
         if log is None or log.stem != task_id or not launches_worker(tool_input.get("command", "")):
             return {}
@@ -225,6 +266,13 @@ def hook(event, session):
 
     with session_file(session) as path:
         state = load(path)
+        if state and kind in ("Stop", "UserPromptSubmit") and state.get("question"):
+            # Consume once. A new user turn supersedes this handoff, and a correction
+            # should never keep an idle chat alive or launch a repair.
+            question = state.pop("question")
+            save(path, state)
+            if kind == "Stop" and not asked_question(event.get("last_assistant_message") or "", question):
+                return {"decision": "block", "reason": ask_in_chat(question), "systemMessage": question}
         if state is None or state.get("ended"):
             return {}
         if kind == "PreToolUse":

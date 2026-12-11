@@ -240,13 +240,13 @@ test("a blocked review with findings asks for its missing evidence until a fresh
   assert.match(ready.stdout, /await-fixes/);
   assert.match(ready.stdout, /QA1 · P1/);
   assert.match(ready.stdout, /Evidence · observed y/);
-  assert.match(ready.stdout, /Next step · Choose/);
+  assert.match(ready.stdout, /^Repair question · Which findings.*\?$/m);
   assert.doesNotMatch(ready.stdout, /Missing evidence/);
   assert.equal(flow.state.fixProposal.approvedIds, undefined);
   writeFileSync(join(root, "changed.txt"), "changed after review");
   const stale = cli("status", flow.id);
   assert.notEqual(stale.status, 0);
-  assert.doesNotMatch(stale.stdout, /Next step · Choose/);
+  assert.doesNotMatch(stale.stdout, /Repair question/);
 });
 test("rejects changed implementation contract and unsupported verdicts", async (t) => {
   const { flow } = fixture(t, [{ ...pass, evidence: [] }]);

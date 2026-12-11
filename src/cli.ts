@@ -58,7 +58,12 @@ function show(flow: Workflow) {
       console.log(progressLine(`${id} · ${severity} · ${actual} (expected ${expected})`));
       console.log(progressLine(`  Evidence · ${evidence}`));
     }
-    console.log("Next step · Choose which findings to repair by ID, approve all, or leave repairs pending.");
+    if (s.next === "await-fixes") {
+      console.log("Reply with finding IDs, all, or none to leave them pending.");
+      console.log("Repair question · Which findings would you like to fix, if any?");
+    } else {
+      console.log("Next step · Choose which findings to repair by ID, approve all, or leave repairs pending.");
+    }
   }
   if (s.next === "await-ui")
     console.log(

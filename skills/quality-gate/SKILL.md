@@ -4,6 +4,10 @@ description: Run the independent pinned Branch Breaker and The Judge reviews aft
 argument-hint: "<feature-id> [approval or accepted UI changes]"
 disable-model-invocation: true
 hooks:
+  UserPromptSubmit:
+    - hooks:
+        - type: command
+          command: '"$HOME/.local/bin/engineering-pipeline" claude-hook'
   PreToolUse:
     - matcher: Bash
       hooks:
@@ -32,7 +36,7 @@ Use the saved checkpoint from `status FEATURE` to choose the question in the mai
 
 At `needs-human`, name the blocked stage and tell the user exactly which checks, evidence, clarification or decision are missing. Use the saved blocker and, when needed, the corresponding stage report. Ask only for the input that will unblock the run. Confirmed findings can be summarized for context. Keep repair choices, suggested repair replies and repair commands out of this checkpoint. Exit code 2 is the expected signal for this pause. When the user supplies the missing input and approves a fresh quality review, include their evidence or decision in the `--approve-ui --note` handoff.
 
-Only at `await-fixes`, show the current proposal's IDs, severity, evidence and expected behavior. Ask which findings to fix. Only after the user explicitly approves findings in this proposal, invoke `quality-gate FEATURE --approve-fixes --finding ID`, repeating `--finding` for each approved ID. Use `--approve-fixes` alone only if the user expressly approves every finding in the proposal. Approval of the UI, a previous repair, or a request to resume does not approve this proposal. New or remaining findings return to this decision checkpoint.
+At `await-fixes`, show the current proposal's IDs, severity, evidence and expected behavior. In the same reply that announces this checkpoint, end with the runner's “Repair question” verbatim and wait for the user's answer. A request to leave repairs pending during a run keeps the proposal unapproved and still gets the question at handoff. If the user then chooses none, acknowledge their choice. Only after the user explicitly approves findings in this proposal, invoke `quality-gate FEATURE --approve-fixes --finding ID`, repeating `--finding` for each approved ID. Use `--approve-fixes` alone only if the user expressly approves every finding in the proposal. Approval of the UI, a previous repair, or a request to resume does not approve this proposal. New or remaining findings return to this decision checkpoint.
 
 Summarize observed findings, fixes, gaps, evidence and the local report. When the state reaches `await-final`, show the result and ask the user for their final decision. Only after explicit final approval invoke `quality-gate FEATURE --approve-final`. The launcher runs every reviewer and fixer. Keep publication and merge decisions with the user.
 

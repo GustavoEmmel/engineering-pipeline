@@ -136,6 +136,47 @@ test("a missing task file leaves the watcher unattached", (t) => {
   assert.match(invoke(["claude-progress", session]), /No task attached/);
 });
 
+const question = "Which findings would you like to fix, if any?";
+const proposalOutput = "await-fixes · example\nBB-002 · P2 · selector\nBB-003 · P3 · paging\nRepair question · " + question + "\n";
+
+test("Claude must ask on the completion turn when its summary omits the repair question", (t) => {
+  const { session, log, follow, invoke, hook } = chatFixture(t);
+  // The watcher may read the proposal before the worker flushes its exit line.
+  writeFileSync(log, proposalOutput);
+  assert.match(invoke(["claude-progress", session, log]), /progress · running/);
+  appendFileSync(log, "Pipeline exited with code 0\n");
+  const stdout = invoke(["claude-progress", session]);
+  const notice = hook("PostToolUse", { tool_input: { command: follow }, tool_response: { stdout } });
+  assert.ok(notice.hookSpecificOutput.additionalContext.includes(question));
+  const correction = hook("Stop", { last_assistant_message: "BB-002 and BB-003 are pending." });
+  assert.equal(correction.decision, "block");
+  assert.ok(correction.reason.includes(question));
+  assert.deepEqual(hook("Stop", { last_assistant_message: question, stop_hook_active: true }), {});
+  assert.deepEqual(hook("Stop", { last_assistant_message: "Later turn" }), {});
+});
+
+test("a foreground quality gate delivers its question once and respects the next user reply", (t) => {
+  const { worker, hook } = chatFixture(t);
+  const complete = () => hook("PostToolUse", { tool_input: { command: worker },
+    tool_response: { stdout: proposalOutput + "Pipeline exited with code 0\n" } });
+  assert.ok(complete().hookSpecificOutput?.additionalContext.includes(question));
+  assert.deepEqual(hook("Stop", { last_assistant_message: "Here are the findings. " + question }), {});
+  assert.deepEqual(hook("Stop", { last_assistant_message: "Later turn" }), {});
+  complete();
+  hook("UserPromptSubmit", { prompt: "Leave them pending." });
+  assert.deepEqual(hook("Stop", { last_assistant_message: "Both remain pending." }), {});
+});
+
+test("the native Desktop exit footer still arms the question and allows explicit choices in the reply", (t) => {
+  const { session, log, follow, invoke, hook } = chatFixture(t);
+  writeFileSync(log, proposalOutput + "Pipeline exited with code 0\n\n[exited with code 0]\n\n");
+  const stdout = invoke(["claude-progress", session, log]);
+  const notice = hook("PostToolUse", { tool_input: { command: follow }, tool_response: { stdout } });
+  assert.ok(notice.hookSpecificOutput.additionalContext.includes(question));
+  assert.deepEqual(hook("Stop", { last_assistant_message:
+    "Which findings would you like to fix, if any: BB-002, BB-003, both, or none?" }), {});
+});
+
 test("the main chat uses the saved checkpoint when a blocked review also has findings", (t) => {
   const { session, log, follow, invoke, hook } = chatFixture(t);
   writeFileSync(log, "needs-human · example\nMissing evidence · Keyboard navigation\nPipeline exited with code 2\n");
@@ -144,6 +185,7 @@ test("the main chat uses the saved checkpoint when a blocked review also has fin
   assert.match(notice.systemMessage, /Missing evidence · Keyboard navigation/);
   assert.match(notice.hookSpecificOutput.additionalContext, /needs-human ask only for the specific missing evidence/);
   assert.match(notice.hookSpecificOutput.additionalContext, /only at await-fixes for quality/);
+  assert.deepEqual(hook("Stop", { last_assistant_message: "Can you supply the missing keyboard check?" }), {});
 });
 
 test("a chained repair and resume attaches as soon as Bash returns the task", (t) => {
