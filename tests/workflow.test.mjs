@@ -336,6 +336,52 @@ test("development verification cannot auto-dispatch a repair", async (t) => {
   assert.equal(calls.length, 6);
 });
 
+test("regression uses current-revision evidence and leaves confirmed remaining findings pending", async (t) => {
+  const items = ["one", "two", "three"].map(id => ({ ...findings.findings[0], id }));
+  const remaining = { ...pass, findings: items.slice(1) };
+  const { flow, calls } = fixture(t, [{ ...findings, findings: items }, remaining]);
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  await flow.run("quality");
+  flow.approveFixes("quality", ["one"]);
+  const evidence = join(flow.dir, "quality-gate", "regression-evidence-" + flow.snapshot() + ".md");
+  writeFileSync(evidence, "Current browser observations");
+  writeFileSync(join(flow.dir, "quality-gate", "regression-evidence-stale.md"), "Obsolete observations");
+  assert.equal(await flow.run("quality"), "await-fixes");
+  assert.match(calls.at(-1).prompt, /Current browser observations/);
+  assert.doesNotMatch(calls.at(-1).prompt, /Obsolete observations/);
+  assert.deepEqual(flow.state.review.findings, items.slice(1));
+  assert.equal(flow.state.review.status, "findings");
+  assert.equal(flow.state.fixProposal.approvedIds, undefined);
+  assert.equal(flow.state.fixes, 1);
+});
+
+test("a material gap alongside actionable findings takes precedence over repair approval", async (t) => {
+  const gap = "Missing runtime evidence for the changed API";
+  const { flow } = fixture(t, [{ ...findings, gaps: [gap] }]);
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  assert.equal(await flow.run("quality"), "needs-human");
+  assert.match(flow.state.message, /Missing runtime evidence/);
+  assert.equal(flow.state.fixProposal, undefined);
+});
+
+test("invalid finding IDs leave an inspectable verdict and a retryable checkpoint", async (t) => {
+  const invalid = { ...findings, findings: [...findings.findings, ...findings.findings] };
+  const { flow } = fixture(t, [invalid, findings]);
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  await assert.rejects(flow.run("quality"), /duplicate finding ID.*QA1/i);
+  const dir = join(flow.dir, "quality-gate");
+  const rejected = readdirSync(dir).find(name => name.startsWith("rejected-"));
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, rejected), "utf8")).output, invalid);
+  assert.equal(flow.state.next, "branch-breaker");
+  assert.equal(await flow.run("quality"), "await-fixes");
+});
+
 test("checkpoints created before approval gates pause before any remaining writes", async (t) => {
   const { flow, root, calls, providers } = fixture(t, [findings]);
   await flow.run("development");

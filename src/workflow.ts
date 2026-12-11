@@ -646,7 +646,9 @@ export class Workflow {
             s.proof.join("\n")
           : stage === "the-judge"
             ? "Conduct a fresh local pre-PR code review against the accepted spec. Produce the evidence-first verdict locally. Skip GitHub posting and PR-only steps."
-            : "Run Branch Breaker functional QA and UX checks on applicable surfaces. Use the scratch workspace for test output. Security checks are defensive static code review only.";
+            : stage === "regression"
+              ? "Run a targeted Branch Breaker regression for the repair, the prior findings and the affected behavior. Keep the IDs of outstanding findings. Record resolved findings in evidence. The verdict covers all remaining findings, including ones the user left pending. Use scratch for test output. Security checks are defensive static code review only."
+              : "Run Branch Breaker functional QA and UX checks on applicable surfaces. Use the scratch workspace for test output. Security checks are defensive static code review only.";
       const prompt =
         skillPrompt +
         "\n" +
@@ -654,7 +656,7 @@ export class Workflow {
         "\n" +
         scope +
         previous +
-        "\nCheck changed code against the standing development rules and report violations as findings with file or test evidence. Return pass only when applicable checks have evidence. Unavailable material coverage is blocked. Supply requirement, expected, actual and evidence for every finding. Use gaps only for unresolved coverage.";
+        "\nCheck changed code against the standing development rules. Give every finding a unique ID, requirement, expected behavior, actual behavior and concrete evidence. Use gaps only for material checks that still lack evidence after considering the accepted inputs. With any such gap return blocked and retain independently evidenced findings. Otherwise return findings for open issues, or pass with concrete evidence if none remain. Use empty arrays when there are no findings or gaps.";
       let p = reviewing
         ? await this.providers.codex(
             pin,
@@ -673,8 +675,8 @@ export class Workflow {
             true,
             observe,
           );
+      p = this.checkedReview(stage, p);
       if (stage === "branch-breaker" && s.plan?.qaFocus?.length) {
-        validateReview(p);
         const parts: [string, Review][] = [["functional", p]];
         for (const focus of new Set(s.plan.qaFocus)) {
           console.log(`Starting ${stage} / ${focus} · ${pin.model} · ${pin.effort}`);
@@ -688,8 +690,7 @@ export class Workflow {
             reviewSchema,
             auditAttempt(this.dir, stage + " / " + focus, pin),
           );
-          validateReview(specialist);
-          parts.push([focus, specialist]);
+          parts.push([focus, this.checkedReview(stage, specialist, focus)]);
         }
         const gaps = parts.flatMap(([name, r]) =>
           r.gaps.map((v) => name + ": " + v),
@@ -712,7 +713,6 @@ export class Workflow {
         };
       }
       if (reviewing) this.checkRevision();
-      validateReview(p);
       output = p;
       if (p.status === "blocked") {
         const missing = p.gaps.map(progressLine).filter(Boolean);
@@ -748,6 +748,23 @@ export class Workflow {
     this.save();
     console.log(`${label} · ${output.status} · ${progressLine(output.summary)}`);
   }
+  private checkedReview(stage: Stage, output: Review, focus?: string): Review {
+    const details = { stage, focus, revision: this.state.digest, output };
+    let verdict: Review;
+    try {
+      verdict = reviewVerdict(output);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const file = join(this.dir, "quality-gate", "rejected-" + randomUUID() + ".json");
+      json(file, { ...details, reason });
+      throw Error(`Invalid ${stage} verdict: ${reason} See ${file}`, { cause: error });
+    }
+    if (verdict.status !== output.status) {
+      const file = join(this.dir, "quality-gate", "reconciled-" + randomUUID() + ".json");
+      json(file, { ...details, effectiveStatus: verdict.status });
+    }
+    return verdict;
+  }
   async run(phase: Phase) {
     const s = this.state;
     if (phase === "development" && s.next === "implement" && !s.taskApproval) {
@@ -770,14 +787,18 @@ export class Workflow {
     const data = Annotation.Root({ handoff: Annotation<Handoff>() });
     const graph = new StateGraph(data).addNode("prepare-context", () => {
       const stage = this.state.next;
-      const previous =
-        stage === "regression"
-          ? "\nRevalidate every prior finding and the affected behavior, including findings that were not approved for repair. Report any still present: " +
-            JSON.stringify({
-              findings: this.state.review,
-              repair: this.state.repair,
-            })
-          : "";
+      let previous = "";
+      if (stage === "regression") {
+        previous = "\nRevalidate every prior finding and the affected behavior, including findings that were not approved for repair. Report any still present: " +
+          JSON.stringify({ findings: s.review, repair: s.repair });
+        const file = join(this.dir, "quality-gate", `regression-evidence-${s.digest}.md`);
+        if (existsSync(file)) {
+          if (!lstatSync(file).isFile())
+            throw Error("Expected a regular regression evidence file: " + file);
+          previous += "\nSupplemental observations for the reviewed revision. Assess these as evidence alongside the code and your independent checks:\n" +
+            textFile(file);
+        }
+      }
       return {
         handoff: {
           scope:
@@ -805,17 +826,21 @@ export class Workflow {
     return this.state.next;
   }
 }
-function validateReview(p: Review) {
-  if (
-    !p.summary.trim() ||
-    (p.status === "pass" &&
-      (p.findings.length ||
-        p.gaps.length ||
-        !p.evidence.some((v) => v.trim()))) ||
-    (p.status === "findings" && (!p.findings.length || p.gaps.length)) ||
-    new Set(p.findings.map((finding) => finding.id)).size !== p.findings.length ||
-    p.findings.some((f) => Object.values(f).some((v) => !v.trim())) ||
-    (p.status === "blocked" && !p.gaps.some((v) => v.trim()))
-  )
-    throw Error("Inconsistent review verdict or missing evidence.");
+function reviewVerdict(p: Review): Review {
+  if (!p.summary.trim()) throw Error("summary is empty.");
+  const ids = new Set<string>();
+  for (const [index, item] of p.findings.entries()) {
+    for (const [field, value] of Object.entries(item)) {
+      if (!value.trim()) throw Error(`findings[${index}].${field} is empty.`);
+    }
+    if (ids.has(item.id.trim())) throw Error("duplicate finding ID " + item.id);
+    ids.add(item.id.trim());
+  }
+  if (p.gaps.some(gap => !gap.trim())) throw Error("gaps contains an empty description.");
+  if (p.gaps.length) return { ...p, status: "blocked" };
+  if (p.status === "blocked") throw Error("blocked verdict must describe the missing evidence in gaps.");
+  if (p.findings.length) return { ...p, status: "findings" };
+  if (p.status === "findings") throw Error("findings verdict contains no findings.");
+  if (!p.evidence.some(value => value.trim())) throw Error("pass verdict is missing evidence.");
+  return p;
 }
