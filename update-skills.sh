@@ -6,4 +6,7 @@ case "${1:-}" in
   --check) mode=check ;;
   *) echo "Usage: ./update-skills.sh [--check]" >&2; exit 2 ;;
 esac
-exec python3 scripts/skills.py "$mode"
+python3 scripts/skills.py "$mode"
+if [ "$mode" = update ]; then
+  python3 scripts/tlc_command.py
+fi

@@ -1,6 +1,6 @@
 ---
 name: start-development
-description: Start or resume a feature in the pinned TLC development pipeline. Use when the user invokes /start-development.
+description: Start or resume a feature in the pinned TLC development pipeline. Plan and create tasks with the configured architect and code with the configured developer.
 argument-hint: "<feature-id> <feature request>"
 disable-model-invocation: true
 hooks:

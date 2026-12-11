@@ -34,4 +34,5 @@ for name in start-development quality-gate; do
   [ -L "$skills_dir/$name" ] || ln -s "$root/skills/$name" "$skills_dir/$name"
 done
 [ -L "$launcher" ] || ln -s "$root/bin/engineering-pipeline" "$launcher"
+python3 scripts/tlc_command.py "$skills_dir"
 "$launcher" doctor

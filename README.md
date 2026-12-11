@@ -1,10 +1,10 @@
 # Engineering Pipeline
 
-Run feature development and independent quality review from two commands in Claude Code. The pipeline starts a fresh provider session for each stage and records its evidence in the feature directory.
+Run feature development and independent quality review from Claude Code. The pipeline starts a fresh provider session for each stage and records its evidence in the feature directory.
 
 | Stage | Skill | Default model | Effort |
 | --- | --- | --- | --- |
-| Specify, design and plan | TLC Spec-Driven | Claude Fable 5.2 | xhigh |
+| Specify, design and create tasks | TLC Spec-Driven | Claude Fable 5.2 | xhigh |
 | Implement each planned batch | TLC Spec-Driven | Claude Opus 5.5 | xhigh |
 | Independently verify the implementation | TLC Spec-Driven | Claude Fable 5.2 | xhigh |
 | Review behavior and UX, then recheck repairs | Branch Breaker | GPT-6.2 Astra | xhigh |
@@ -13,7 +13,7 @@ Run feature development and independent quality review from two commands in Clau
 
 ## Install on a Mac
 
-Use a permanent location for the clone. The installer links Claude Code's two user skills and the command-line launcher to it.
+Use a permanent location for the clone. The installer links Claude Code’s development commands, quality gate and command-line launcher to this clone. If a standalone Claude Code copy of `tlc-spec-driven` already exists, the installer saves it under `~/.claude/engineering-pipeline-backups/` (under `CLAUDE_CONFIG_DIR` for a custom profile) and prints its location.
 
 ```sh
 gh repo clone GustavoEmmel/engineering-pipeline
@@ -35,10 +35,10 @@ Claude login opens the official subscription sign-in and saves the pipeline's se
 
 ## Use from Claude Code
 
-Open a fresh local Claude Code session in the target Git checkout. Start with a feature description and a short ID.
+Open a fresh local Claude Code session in the target Git checkout. Both `/tlc-spec-driven` and `/start-development` launch the same workflow and read their model pins from `pipeline.yaml`. Start with a feature description and a short ID.
 
 ```text
-/start-development customer-search Search all customer records, including unloaded pages.
+/tlc-spec-driven customer-search Search all customer records, including unloaded pages.
 ```
 
 The launching chat follows each worker through its checkpoint, including workers started by a plain-text approval or revision request. Claude reports progress during the run and brings the next decision back to that chat. Each worker registers its session and Bash output file when it starts, including on retries. The foreground progress check follows that file through completion.
@@ -51,7 +51,7 @@ Fable drafts the requirements, acceptance criteria, design, implementation contr
 
 LangGraph’s context-preparation node reads the accepted artifacts and passes a stage-specific handoff to the next worker. Astra receives the accepted scope and a read-only view of the checkout. When Fable’s plan identifies material UX, accessibility, data integrity, performance or resilience risks, Branch Breaker starts separate pinned Astra sessions for those reviews. When a reviewer finds issues, Claude Code pauses and asks you to approve all findings or select their IDs. Opus receives only the approved findings and the original implementation contract. A fresh Astra session checks the repairs and any outstanding findings, even when the fixer reports a blocked result after editing a partial set. The Judge reviews the resulting diff before you receive the final report. The default budget is three quality repair rounds. Unresolved disputes, unavailable essential coverage and exhausted repair budgets pause for a human decision. The local workflow ends with your final approval.
 
-Both slash commands use skill hooks to show new stage changes, worker commentary and tool activity in the active Claude Code chat while the workers run. The chat follows the current task until the pipeline stops for input or exits. Sessions with hooks disabled can still read the Bash task log. To watch the raw stream directly in the Claude Code terminal, prefix a CLI command below with `!` to run it in Claude Code's shell mode.
+The slash commands use skill hooks to show new stage changes, worker commentary and tool activity in the active Claude Code chat while the workers run. The chat follows the current task until the pipeline stops for input or exits. Sessions with hooks disabled can still read the Bash task log. To watch the raw stream directly in the Claude Code terminal, prefix a CLI command below with `!` to run it in Claude Code's shell mode.
 
 ### CLI equivalents
 
@@ -102,7 +102,7 @@ From this clone, run:
 ./update-skills.sh
 ```
 
-The check reports each installed tree and the latest upstream tree. Exit 0 means current, 10 means updates exist, and any other failure signals an error. The update stages complete skill bundles and replaces `skills.lock.json` only after all three are available. New features use the updated skills. Checkpointed features keep their original skill trees. Keep the cache under `.pipeline/` for active features. Reinstalling in a new clone restores the checked-in lock. Commit and push `skills.lock.json` to reproduce an update on another Mac. Your general Claude and Codex skill libraries are managed independently.
+The check reports each installed tree and the latest upstream tree. Exit 0 means current, 10 means updates exist, and any other failure signals an error. The update stages complete skill bundles and replaces `skills.lock.json` only after all three are available. New features use the updated skills. Checkpointed features keep their original skill trees. Keep the cache under `.pipeline/` for active features. Reinstalling in a new clone restores the checked-in lock. Commit and push `skills.lock.json` to reproduce an update on another Mac. Use this updater for the pipeline-managed Claude Code command. The standalone Codex skill has its own installation.
 
 TLC Spec-Driven and The Judge come from the [Tech Leads Club catalog](https://github.com/tech-leads-club/agent-skills). Branch Breaker comes from [GustavoEmmel/branch-breaker](https://github.com/GustavoEmmel/branch-breaker).
 
