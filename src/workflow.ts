@@ -714,16 +714,19 @@ export class Workflow {
       if (reviewing) this.checkRevision();
       validateReview(p);
       output = p;
-      if (p.status === "blocked")
-        this.stop(stage, p.summary + " " + p.gaps.join(" "));
-      else if (p.status === "findings") {
+      if (p.status === "blocked") {
+        const missing = p.gaps.map(progressLine).filter(Boolean);
+        this.stop(stage, [p.summary, ...missing.map(gap => "Missing evidence · " + gap)].join("\n"));
+      } else if (p.status === "findings") {
         const previousDispute = s.repair?.status === "disputed";
         s.review = p;
         const attempts = reviewing ? s.fixes : s.devFixes;
         if (attempts >= this.settings.max_fix_iterations || previousDispute)
           this.stop(
             stage,
-            "Unresolved findings need a human decision. " + p.summary,
+            (previousDispute
+              ? "A repair is disputed. Clarify the expected behavior for the next review. "
+              : `The repair limit of ${attempts} rounds was reached. Decide how to proceed with the unresolved issues. `) + p.summary,
           );
         else this.proposeFixes(reviewing ? "quality" : "development");
       } else if (stage === "verify") s.next = "await-ui";

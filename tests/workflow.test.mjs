@@ -10,7 +10,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { Workflow } from "../dist/workflow.js";
 
 const plan = {
@@ -202,8 +203,50 @@ test("repair budget and unresolved coverage cannot pass the gate", async (t) => 
     flow.approveFixes("quality");
   }
   assert.equal(await flow.run("quality"), "needs-human");
+  assert.match(flow.state.message, /repair limit/i);
   assert.equal(flow.state.fixes, 3);
   assert.throws(() => flow.approveFinal(), /pass first/);
+});
+
+test("a blocked review with findings asks for its missing evidence until a fresh review proposes repairs", async (t) => {
+  const gaps = ["Keyboard navigation has not been checked.", "Missing narrow-width layout evidence."];
+  const blocked = { ...findings, status: "blocked", summary: "UI checks incomplete.", gaps };
+  const { flow, root, calls } = fixture(t, [blocked, findings]);
+  const cli = (...args) => spawnSync(
+    process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), ...args],
+    { cwd: root, encoding: "utf8" },
+  );
+  await approveDevelopment(flow);
+  await flow.run("development");
+  flow.approveUI();
+  assert.equal(await flow.run("quality"), "needs-human");
+  const waiting = cli("status", flow.id);
+  assert.equal(waiting.status, 2);
+  assert.match(waiting.stdout, /needs-human/);
+  for (const gap of gaps) assert.ok(waiting.stdout.includes("Missing evidence · " + gap));
+  assert.match(waiting.stdout, /Next step · Provide/);
+  assert.doesNotMatch(waiting.stdout, /approve all findings|which findings|identify the findings to fix/i);
+  const count = calls.length;
+  const premature = cli("quality-gate", flow.id, "--approve-fixes", "--finding", "QA1");
+  assert.equal(premature.status, 1);
+  assert.match(premature.stderr, /not waiting for repair approval/i);
+  assert.equal(await flow.run("quality"), "needs-human");
+  assert.equal(calls.length, count);
+
+  flow.approveUI("Browser evidence supplied for both checks.");
+  assert.equal(await flow.run("quality"), "await-fixes");
+  const ready = cli("status", flow.id);
+  assert.equal(ready.status, 0);
+  assert.match(ready.stdout, /await-fixes/);
+  assert.match(ready.stdout, /QA1 · P1/);
+  assert.match(ready.stdout, /Evidence · observed y/);
+  assert.match(ready.stdout, /Next step · Choose/);
+  assert.doesNotMatch(ready.stdout, /Missing evidence/);
+  assert.equal(flow.state.fixProposal.approvedIds, undefined);
+  writeFileSync(join(root, "changed.txt"), "changed after review");
+  const stale = cli("status", flow.id);
+  assert.notEqual(stale.status, 0);
+  assert.doesNotMatch(stale.stdout, /Next step · Choose/);
 });
 test("rejects changed implementation contract and unsupported verdicts", async (t) => {
   const { flow } = fixture(t, [{ ...pass, evidence: [] }]);

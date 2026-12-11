@@ -39,21 +39,26 @@ engineering-pipeline status FEATURE`;
 function show(flow: Workflow) {
   const s = flow.state;
   if (s.next === "await-final" || s.next === "approved") flow.checkRevision();
+  const awaitingFixes = s.next === "await-fixes" || s.next === "await-dev-fixes";
+  if (awaitingFixes) flow.checkFixProposal();
   console.log(s.next + " · " + flow.id);
+  if (s.next === "needs-human" && s.waitingAt) console.log("Blocked stage · " + s.waitingAt);
   if (s.message) console.log(s.message);
   console.log("Artifacts: " + flow.dir);
+  if (s.next === "needs-human")
+    console.log("Next step · Provide the missing evidence, clarification or decision described above.");
   if (s.next === "await-plan") {
     console.log("Review spec.md, acceptance-criteria.md, design.md, and implementation-contract.md. Continue with explicit plan approval.");
     if (s.plan?.summary) console.log(progressLine(s.plan.summary));
   }
   if (s.next === "await-tasks")
     console.log("Review tasks.md and explicitly approve the task list before implementation.");
-  if (s.next === "await-fixes" || s.next === "await-dev-fixes") {
-    console.log("Approve all findings or identify the findings to fix. Repair work is paused.");
+  if (awaitingFixes) {
     for (const { id, severity, expected, actual, evidence } of s.review?.findings ?? []) {
       console.log(progressLine(`${id} · ${severity} · ${actual} (expected ${expected})`));
       console.log(progressLine(`  Evidence · ${evidence}`));
     }
+    console.log("Next step · Choose which findings to repair by ID, approve all, or leave repairs pending.");
   }
   if (s.next === "await-ui")
     console.log(

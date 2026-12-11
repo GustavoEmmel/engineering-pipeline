@@ -136,6 +136,16 @@ test("a missing task file leaves the watcher unattached", (t) => {
   assert.match(invoke(["claude-progress", session]), /No task attached/);
 });
 
+test("the main chat uses the saved checkpoint when a blocked review also has findings", (t) => {
+  const { session, log, follow, invoke, hook } = chatFixture(t);
+  writeFileSync(log, "needs-human · example\nMissing evidence · Keyboard navigation\nPipeline exited with code 2\n");
+  const stdout = invoke(["claude-progress", session, log]);
+  const notice = hook("PostToolUse", { tool_input: { command: follow }, tool_response: { stdout } });
+  assert.match(notice.systemMessage, /Missing evidence · Keyboard navigation/);
+  assert.match(notice.hookSpecificOutput.additionalContext, /needs-human ask only for the specific missing evidence/);
+  assert.match(notice.hookSpecificOutput.additionalContext, /only at await-fixes for quality/);
+});
+
 test("a chained repair and resume attaches as soon as Bash returns the task", (t) => {
   const { session, worker, taskId, log, hook, invoke } = chatFixture(t);
   const launch = command => hook("PostToolUse", {

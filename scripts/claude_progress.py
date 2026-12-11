@@ -201,8 +201,11 @@ def hook(event, session):
             visible = "\n".join(line for line in output[:-1] if line.strip())
             guidance = instruction
             if output[-1] == ENDED:
-                guidance = ("Report the result or blocker in this chat now. If the checkpoint requires a decision, "
-                            "ask the user here and wait for their reply.")
+                guidance = ("Report the saved checkpoint and its next step in this chat. If the checkpoint or its "
+                            "details are missing from the output, read engineering-pipeline status for this feature. "
+                            "At needs-human ask only for the specific missing evidence, clarification or decision. "
+                            "Findings in a blocked report are informational. Offer a choice of repairs only at "
+                            "await-fixes for quality or await-dev-fixes for development, using the current proposal.")
             elif visible:
                 guidance = ("Tell the user what the worker is doing in this chat before the next progress check. "
                             "Surface issues promptly and skip repeated heartbeats. " + instruction)
