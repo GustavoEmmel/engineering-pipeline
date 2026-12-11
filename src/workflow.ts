@@ -24,6 +24,11 @@ import { auditAttempt, modelHistory } from "./audit.js";
 import { claudeRun, codexRun } from "./providers.js";
 import { progressLine } from "./progress.js";
 
+const developmentRules = readFileSync(
+  new URL("../development-rules.md", import.meta.url),
+  "utf8",
+).trim();
+
 export const planSchema = z.strictObject({
   status: z.enum(["ready", "blocked"]),
   summary: z.string(),
@@ -506,7 +511,7 @@ export class Workflow {
       : "tlc-spec-driven";
     const bundle = skillDir(skill, s.skills);
     const skillPrompt =
-      "Read " +
+      developmentRules + "\n\nRead " +
       join(bundle, "SKILL.md") +
       " and its relevant references. Apply its method within this assignment.";
     const meta = {
@@ -527,7 +532,7 @@ export class Workflow {
         pin,
         this.root,
         skillPrompt +
-          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. Select specialist QA tracks in qaFocus only for material risks beyond general functional QA. Use an empty array for routine changes. Keep small-feature plans compact. Return markdown in the respective fields. Leave commits and publication to the user. If a product decision is required, return blocked with the actual question.\nFeature: " +
+          "\nSpecify, design and plan ordered, independently executable work batches. Include acceptance IDs, project rules, tests, UI and architectural decisions. In the contract and relevant tasks, name the existing code to reuse or extend, the backend query and shared UI components where applicable, and how to verify those choices. Select specialist QA tracks in qaFocus only for material risks beyond general functional QA. Use an empty array for routine changes. Keep small-feature plans compact. Return markdown in the respective fields. Leave commits and publication to the user. If a product decision is required, return blocked with the actual question.\nFeature: " +
           s.brief +
           "\nHuman clarifications: " +
           s.notes,
@@ -649,7 +654,7 @@ export class Workflow {
         "\n" +
         scope +
         previous +
-        "\nReturn pass only when applicable checks have evidence. Unavailable material coverage is blocked. Supply requirement, expected, actual and evidence for every finding. Use gaps only for unresolved coverage.";
+        "\nCheck changed code against the standing development rules and report violations as findings with file or test evidence. Return pass only when applicable checks have evidence. Unavailable material coverage is blocked. Supply requirement, expected, actual and evidence for every finding. Use gaps only for unresolved coverage.";
       let p = reviewing
         ? await this.providers.codex(
             pin,

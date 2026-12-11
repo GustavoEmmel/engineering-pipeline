@@ -146,6 +146,11 @@ test("both phases preserve pins, reuse the original contract and wait for fix ap
     calls.map((c) => c.pin),
     expectedRoles.map((role) => flow.settings.models[role]),
   );
+  const rules = readFileSync(new URL("../development-rules.md", import.meta.url), "utf8").trim();
+  assert.match(rules, /reuse/i);
+  assert.match(rules, /search, filtering and pagination on the backend/i);
+  assert.match(rules, /never use raw native HTML/i);
+  for (const { prompt } of calls) assert.ok(prompt.startsWith(rules));
   assert.ok(
     calls[5].prompt.includes("Original contract") &&
       calls[5].prompt.includes("QA1"),
