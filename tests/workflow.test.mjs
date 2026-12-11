@@ -352,3 +352,17 @@ test("progress ticks cannot change fenced examples, future tasks, or the draft b
     assert.equal(flow.state.task, 0);
   }
 });
+
+test("TLC 5.1 slice checkboxes can be completed in numbered task headings", async (t) => {
+  const planned = { ...plan, tasks: ["- [ ] **S1** Double the input", "[ ] **S2** Test negative numbers"] };
+  let taskFile;
+  const { flow } = fixture(t, [], () => {
+    const text = readFileSync(taskFile, "utf8");
+    writeFileSync(taskFile, text.replace("[ ]", "[x]"));
+    return done;
+  }, pass, planned);
+  await approveDevelopment(flow);
+  taskFile = join(flow.dir, "tasks.md");
+  assert.equal(await flow.run("development"), "await-ui");
+  assert.equal(readFileSync(taskFile, "utf8"), "1. - [x] **S1** Double the input\n2. [x] **S2** Test negative numbers\n");
+});

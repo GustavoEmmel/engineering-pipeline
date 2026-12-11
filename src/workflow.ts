@@ -135,7 +135,9 @@ function matchesTaskList(tasks: string[], actual: string, activeTask?: number) {
     }
     if (line === current[index]) return true;
     if (fence || index >= allowedLines) return false;
-    return current[index].replace(/^( {0,3}[-*+][ \t]+)\[[xX]\](?=[ \t])/, "$1[ ]") === line;
+    // taskList() numbers each slice, including ones that already start with a Markdown bullet.
+    const checkbox = /^(\d+\. (?:[-*+][ \t]+)?| {0,3}[-*+][ \t]+)\[[xX]\](?=[ \t])/;
+    return current[index].replace(checkbox, "$1[ ]") === line;
   });
 }
 
